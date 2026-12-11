@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.0.22
+// @version      2.1.0
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.0.22';
+    const CORE_VERSION = '2.1.0';
     const TEST_CONFIG = globalThis.__TM_BEATPORTDL_TEST_MODE__;
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
@@ -99,6 +99,26 @@
     const DOWNLOAD_PREFIX = 'beatport.downloaded.v1.';
     const DOWNLOAD_REVISION_KEY = 'beatport.downloadRevision.v1';
     const downloadedMemory = new Map();
+    const iconsByKey = new Map();
+    const DEST_PREFIX = 'beatport.destinations.v1.';
+    let jobStates = new Map();
+
+    function destinationFlags(key) {
+        return typeof GM_getValue === 'function' ? Number(GM_getValue(DEST_PREFIX + key, 0)) & 3 : 0;
+    }
+
+    function updateJobIcons(snapshot) {
+        const next = new Map();
+        for (const job of [...(snapshot.jobs || []), ...(snapshot.issues || [])]) {
+            if (!job.media_key || next.has(job.media_key) || ['completed','cancelled'].includes(job.state)) continue;
+            next.set(job.media_key, job.error ? 'failed' : job.state);
+        }
+        const previous = jobStates;
+        jobStates = next;
+        for (const key of new Set([...previous.keys(), ...next.keys()])) {
+            if (previous.get(key) !== next.get(key)) refreshKey(key);
+        }
+    }
     let downloadSync = null;
     let pendingDownloadRevision = '';
     const SUBMISSION_DAYS = 90;
@@ -278,8 +298,13 @@
                 const key = DOWNLOAD_PREFIX + id;
                 const saved = typeof GM_getValue === 'function' ? GM_getValue(key, 0) : 0;
                 const next = Math.max(stamp, validDownloadTime(saved), downloadedMemory.get(key) || 0);
+                const flags = result.destinations?.[id];
+                const oldFlags = destinationFlags(id);
+                const routes = oldFlags | (Number.isInteger(flags) ? flags & 3 : 0);
+                if (routes !== oldFlags && typeof GM_setValue === 'function') GM_setValue(DEST_PREFIX + id, routes);
                 downloadedMemory.set(key, next);
                 if (typeof GM_setValue === 'function' && saved !== next) GM_setValue(key, next);
+                if (saved !== next || routes !== oldFlags) refreshKey(id);
             }
             // Do not replace a revision another tab committed during this read.
             if (typeof GM_setValue === 'function'
@@ -287,7 +312,6 @@
                 GM_setValue(DOWNLOAD_REVISION_KEY, result.revision);
             }
             syncedRevision = result.revision;
-            refreshSubmissionIcons();
         }).catch(() => { /* Keep confirmed cached marks when the helper sleeps. */ })
             .finally(() => {
                 downloadSync = null;
@@ -314,9 +338,15 @@
         const downloaded = downloadTime(media);
         icon.classList.toggle('tm-beatportdl-local-submitted', Boolean(when));
         icon.classList.toggle('tm-beatportdl-local-downloaded', Boolean(downloaded));
-        if (!instance.feedbackTimers.has(icon)) {
+        const id = mediaKey(media);
+        const flags = destinationFlags(id);
+        const state = jobStates.get(id);
+        const mark = { queued:'◷', downloading:'↓', processing:'⋯', waiting_venus:'⇢', failed:'!' }[state];
+        icon.dataset.job = state || '';
+        icon.dataset.saved = ['', 'Local only', 'Venus', 'Local and Venus'][flags];
+        if (!instance.feedbackTimers.has(icon) && !icon._sending) {
             icon.disabled = false;
-            icon.textContent = downloaded ? '✓' : when ? '↻' : '⇩';
+            icon.textContent = mark || (downloaded ? (flags === 1 ? '✓ᴸ' : '✓') : when ? '↻' : '⇩');
         }
         // Link and page-title controls both follow the text they describe.
         // Keep that context here so submission refreshes cannot overwrite it.
@@ -327,7 +357,8 @@
         const action = downloaded ? `Downloaded ${new Date(downloaded).toLocaleString()}; queue ${download} again`
             : when ? `Submitted ${new Date(when).toLocaleString()} (download not confirmed); queue ${download} again`
             : `Queue ${download}`;
-        icon.title = `${action} (Shift-click copies the URL)`;
+        const status = {queued:'Queued',downloading:'Downloading',processing:'Processing',waiting_venus:'Waiting for Venus',failed:'Retry · see Issues for details'}[state];
+        icon.title = [status, icon.dataset.saved, action, 'Right-click for destination · Shift-click copies the URL'].filter(Boolean).join(' · ');
         icon.setAttribute('aria-label', icon.title);
     }
 
@@ -335,15 +366,28 @@
         document.querySelectorAll?.(`.${ICON_CLASS}`).forEach(refreshSubmissionIcon);
     }
 
-    function watchSubmission(media) {
+    function refreshKey(id) {
+        for (const icon of iconsByKey.get(id) || []) {
+            if (icon.isConnected && mediaKey(icon._tmBeatportMedia) === id) refreshSubmissionIcon(icon);
+        }
+    }
+
+    function watchSubmission(media, icon) {
+        const id = mediaKey(media);
+        if (!iconsByKey.has(id)) iconsByKey.set(id, new Set());
+        iconsByKey.get(id).add(icon);
         if (typeof GM_addValueChangeListener !== 'function'
             || typeof GM_removeValueChangeListener !== 'function') return;
         for (const key of [submissionKey(media), DOWNLOAD_PREFIX + mediaKey(media)]) {
-            if (!watchedSubmissions.has(key)) watchedSubmissions.set(key, GM_addValueChangeListener(key, refreshSubmissionIcons));
+            if (!watchedSubmissions.has(key)) watchedSubmissions.set(key, GM_addValueChangeListener(key, () => refreshKey(id)));
         }
     }
 
     function pruneSubmissionListeners() {
+        for (const [id, icons] of iconsByKey) {
+            for (const icon of icons) if (!icon.isConnected || mediaKey(icon._tmBeatportMedia) !== id) icons.delete(icon);
+            if (!icons.size) iconsByKey.delete(id);
+        }
         const visible = new Set();
         document.querySelectorAll(`.${ICON_CLASS}`).forEach(icon => {
             if (icon._tmBeatportMedia) {
@@ -366,7 +410,7 @@
         const key = submissionKey(media);
         if (typeof GM_setValue !== 'function') submissionMemory.set(key, now);
         if (typeof GM_setValue === 'function') GM_setValue(key, now);
-        refreshSubmissionIcons();
+        refreshKey(mediaKey(media));
     }
 
     function pruneSubmissionStorage(now = Date.now()) {
@@ -454,13 +498,25 @@
         }
     }
 
-    function handleMediaAction(event, media, icon) {
+    function handleMediaAction(event, media, icon, override) {
         if (event?.shiftKey) return copyMediaUrl(media, icon);
+        const mode = override || (loaderConfig.localOnly ? 'local' : 'library');
+        if (!override && jobStates.get(mediaKey(media)) === 'failed') {
+            const issue = queueLastSnapshot?.issues?.find(job => job.media_key === mediaKey(media));
+            if (issue) {
+                const route = issue.mode === 'local' ? 'Local only' : 'Venus';
+                const retry = issue.state === 'waiting_venus' ? 'Retry transfer' : 'Retry download';
+                if (window.confirm(retry + ' · ' + route + '?')) panelAction('/retry',{id:issue.id});
+                return false;
+            }
+        }
         const downloaded = downloadTime(media);
-        if (downloaded && !window.confirm('This item was already downloaded. Download again?')) return false;
+        const flags = destinationFlags(mediaKey(media));
+        const sameDestination = downloaded && (!flags || flags & (mode === 'local' ? 1 : 2));
+        if (sameDestination && !window.confirm('This item was already downloaded. Download again?')) return false;
         if (!downloaded && submissionTime(media) && !window.confirm(`This item was submitted in the last ${SUBMISSION_DAYS} days. Submit again?`)) return false;
         if (!confirmLargeJob(media)) return false;
-        return submitDownloadJob(media, icon);
+        return submitDownloadJob(media, icon, mode, !!sameDestination);
     }
 
     function createSafariMouseActivation(icon, activate) {
@@ -508,6 +564,15 @@
     }
 
     function bindMediaAction(icon) {
+        icon.addEventListener('contextmenu', event => {
+            event.preventDefault(); event.stopPropagation();
+            showDestinationMenu(icon);
+        });
+        icon.addEventListener('keydown', event => {
+            if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                event.preventDefault(); event.stopPropagation(); showDestinationMenu(icon);
+            }
+        });
         const safariMouse = isSafari27(globalThis.navigator?.userAgent || '')
             ? createSafariMouseActivation(icon, event => handleMediaAction(event, icon._tmBeatportMedia, icon))
             : null;
@@ -569,8 +634,8 @@
         return null;
     }
 
-    function claimJob(media, now = Date.now()) {
-        const key = mediaKey(media);
+    function claimJob(media, now = Date.now(), mode = '') {
+        const key = mediaKey(media) && mediaKey(media) + ':' + mode;
         const lastQueued = instance.recentJobs.get(key);
         if (!key || (lastQueued !== undefined && now - lastQueued < JOB_DEBOUNCE_MS)) return false;
         instance.recentJobs.set(key, now);
@@ -600,19 +665,30 @@
         for (const objectUrl of Array.from(instance.objectUrlTimers.keys())) revokeObjectUrl(objectUrl);
     }
 
-    function submitDownloadJob(media, icon) {
-        if (!media?.url || !icon || icon.disabled || !claimJob(media)) return false;
-        icon.disabled = true;
-        const mode = loaderConfig.localOnly ? 'local' : 'library';
+    function submitDownloadJob(media, icon, mode = loaderConfig.localOnly ? 'local' : 'library', force = false) {
+        if (!media?.url || !icon || icon.disabled || !claimJob(media, Date.now(), mode)) return false;
+        icon.disabled = icon._sending = true;
         ensureQueuePanel();
         queueMessage('Sending request…');
-        queueAPI('/jobs', { urls: [media.url], mode }).then(() => {
-            recordSubmission(media);
-            if (mediaKey(icon._tmBeatportMedia) === mediaKey(media)) setFeedback(icon, true);
-            queueMessage('Queued');
+        queueAPI('/jobs', { urls: [media.url], mode, ...(force ? {force:true} : {}) }).then(result => {
+            icon._sending = false;
+            if (mediaKey(icon._tmBeatportMedia) !== mediaKey(media)) refreshSubmissionIcon(icon);
+            const outcome = result.outcomes?.[mediaKey(media)];
+            const target = mode === 'local' ? 'Local only' : 'Venus';
+            const message = outcome === 'saved' ? 'Already saved' : outcome === 'pending' ? 'Already queued'
+                : result.added === 0 ? 'Nothing added' : outcome === 'retried' ? 'Retry queued' : 'Queued';
+            if (result.added !== 0) recordSubmission(media);
+            if (mediaKey(icon._tmBeatportMedia) === mediaKey(media)) {
+                if (result.added === 0) refreshSubmissionIcon(icon);
+                else setFeedback(icon, true);
+            }
+            queueMessage(message);
+            showStatus(message + ' · ' + target);
             refreshQueueAfterAction();
         }).catch(error => {
-            instance.recentJobs.delete(mediaKey(media));
+            icon._sending = false;
+            if (mediaKey(icon._tmBeatportMedia) !== mediaKey(media)) refreshSubmissionIcon(icon);
+            instance.recentJobs.delete(mediaKey(media) + ':' + mode);
             if (mediaKey(icon._tmBeatportMedia) === mediaKey(media)) setFeedback(icon, false);
             queueMessage(error.message, true);
         });
@@ -684,7 +760,7 @@
         icon._tmBeatportMedia = media;
         updateLabelParent(icon.parentElement);
         updateActionMarquee(icon.parentElement);
-        watchSubmission(media);
+        watchSubmission(media, icon);
         refreshSubmissionIcon(icon);
     }
 
@@ -823,7 +899,7 @@
         icon.dataset.tmBeatportMediaKey = mediaKey(media);
         icon._tmBeatportMedia = media;
         if (titleChanged || !instance.resizeObserver) observeTitleSize(heading, parent);
-        watchSubmission(media);
+        watchSubmission(media, icon);
         refreshSubmissionIcon(icon);
         scheduleTitlePosition();
     }
@@ -929,6 +1005,16 @@
             .${ICON_CLASS}:disabled { cursor: wait; }
             .${ICON_CLASS}.tm-beatportdl-local-queued { background: #ffffff; opacity: 1; }
             .${ICON_CLASS}.tm-beatportdl-local-error { background: #ff6b6b; opacity: 1; }
+            .${ICON_CLASS}[data-tm-beatport-media-key^="artist:"],
+            .${ICON_CLASS}[data-tm-beatport-media-key^="label:"] { opacity:.55; background:#b1c7bc; }
+            .${ICON_CLASS}[data-job="waiting_venus"] { color:#271900!important;background:#ffc65a;opacity:1; }
+            .${ICON_CLASS}[data-job="failed"] { background:#ff8179;opacity:1; }
+            .${ICON_CLASS}[data-job="queued"],.${ICON_CLASS}[data-job="processing"],.${ICON_CLASS}[data-job="downloading"] { background:#c4e3ff;opacity:1; }
+            .${ICON_CLASS}[data-saved="Local only"] { font-size:10px; }
+            main .${ICON_CLASS}:not(.${TITLE_ICON_CLASS}) { height:22px!important;min-height:22px!important;max-height:22px!important;
+                width:22px!important;min-width:22px!important;max-width:22px!important;flex-basis:22px!important;
+                border:3px solid transparent!important;background-clip:padding-box;margin-left:2px!important; }
+            .${ICON_CLASS}:focus-visible { outline:2px solid #70ffc1;outline-offset:2px;opacity:1; }
             .${TITLE_WRAP_CLASS} { position: relative !important; }
             .${ICON_CLASS}.${TITLE_ICON_CLASS} {
                 align-self: auto; left: var(--tm-beatportdl-title-left) !important; margin: 0 !important;
@@ -986,7 +1072,7 @@
         window.clearTimeout(queueSleepTimer);
         if (!queuePanel) return;
         const label = queuePanel.querySelector('[data-sleep]');
-        label.hidden = !queueLastSnapshot || (!queueLastSnapshot.active && !queueSleepAt);
+        label.hidden = !queueLastSnapshot || !!queueLastSnapshot.active || !queueSleepAt;
         if (queueLastSnapshot?.active) { label.textContent = 'Helper stays awake while working.'; return; }
         if (!queueSleepAt || !queueLastSnapshot) return;
         const seconds = Math.max(0, Math.ceil((queueSleepAt - performance.now()) / 1000));
@@ -1042,12 +1128,12 @@
         if (!queuePanel || !queueLastSnapshot) return;
         const open = !queuePanel.querySelector('[data-panel]').hidden;
         const historyOpen = queuePanel.querySelector('[data-history]').open;
-        const errors = (queueLastSnapshot.jobs || []).filter(job =>
+        const errors = (queueLastSnapshot.issues || queueLastSnapshot.jobs || []).filter(job =>
             Number(job.updated) >= queueErrorAlertsSince && (job.state === 'failed' || job.state === 'waiting_venus' && job.error));
         const reviewed = Object.create(null);
         for (const job of errors) {
             const stamp = Number(job.updated) || 1;
-            if (open && (job.state !== 'failed' || historyOpen)) {
+            if (open && (modernQueue() ? view === 'issues' : job.state !== 'failed' || historyOpen)) {
                 reviewed[job.id] = Math.max(reviewed[job.id] || 0, stamp);
             }
         }
@@ -1059,14 +1145,17 @@
         button.classList.toggle('needs-attention', !open && unseen > 0);
         const current = queueLastSnapshot.current_count ?? (queueLastSnapshot.jobs || []).filter(job => ['queued','downloading','processing','waiting_venus'].includes(job.state)).length;
         button.textContent = unseen ? `Downloads · ${unseen} to check` : 'Downloads' + (current ? ' · ' + current : '');
-        button.title = unseen ? 'A download needs attention. Open the panel and History to review.' : 'Open download queue';
+        button.title = unseen ? 'A download needs attention. Open ' + (modernQueue() ? 'Issues' : 'History') + ' to review.' : 'Open download queue';
+        button.setAttribute('aria-label', button.textContent + ' · ' + button.dataset.destination);
     }
 
     function pairingStatus(state) {
         if (!queuePanel) return;
         const labels = { connected:'Connected to local helper', saved:'Pairing saved · helper asleep or unavailable',
             missing:'This browser needs one-time setup', rejected:'Pairing needs repair · pair this browser again' };
-        queuePanel.querySelector('[data-pairing-status]').textContent = labels[state];
+        field('pairing-status').textContent = labels[state];
+        field('pairing-status').hidden = state === 'connected';
+        field('wake').hidden = state !== 'saved';
         queuePanel.querySelector('[data-auto-pair]').hidden = state === 'connected' || state === 'saved';
     }
 
@@ -1182,80 +1271,231 @@
 
     function setQueueOpen(open) {
         if (!queuePanel) return;
-        if (!open) clearAccountFields();
+        if (!open) { clearAccountFields(); browseEpoch++; browseKey = ''; }
+        field('once').hidden = true;
+        field('toggle').hidden = open;
         queuePanel.querySelector('[data-panel]').hidden = !open;
         queuePanel.querySelector('[data-toggle]').setAttribute('aria-expanded', String(open));
         updateQueueAttention();
         updateHelperCountdown();
-        if (open) pollQueue();
+        if (open) {
+            positionQueue();
+            if (modernQueue()) field('close').focus({preventScroll:true});
+            if (queueLastSnapshot) drawLists(queueLastSnapshot);
+            pollQueue();
+        }
+    }
+
+    const field = name => queuePanel.querySelector('[data-' + name + ']');
+    let view = 'queue', browseEpoch = 0, browsePage = 0, browseKey = '', searchTimer;
+    let pendingIcon = null;
+    const modernQueue = () => queueLastSnapshot?.panel_version >= 2;
+
+    function showDestinationMenu(icon) {
+        ensureQueuePanel();
+        pendingIcon = {icon, key:mediaKey(icon._tmBeatportMedia)};
+        const menu = field('once');
+        menu.hidden = false;
+        const rect = icon.getBoundingClientRect();
+        menu.style.left = Math.max(4, Math.min(rect.left, innerWidth - menu.offsetWidth - 8)) + 'px';
+        menu.style.top = Math.max(4, Math.min(rect.bottom + 4, innerHeight - menu.offsetHeight - 8)) + 'px';
+        menu.querySelector('button').focus();
+    }
+
+    function setView(next) {
+        if (!modernQueue() && !field('nav').hidden) { queueMessage('Start the helper to browse your queue.'); return; }
+        view = next; browseEpoch++; browseKey = ''; browsePage = 0;
+        field('scroll').scrollTop = 0;
+        for (const button of queuePanel.querySelectorAll('[data-view]')) {
+            button.setAttribute('aria-pressed', String(button.dataset.view === view));
+        }
+        field('history').open = view === 'history';
+        if (view !== 'settings') clearAccountFields();
+        if (queueLastSnapshot) drawLists(queueLastSnapshot);
+        updateQueueAttention();
+    }
+
+    function queueRow(job) {
+        const row = document.createElement('article');
+        const title = document.createElement('strong'); title.textContent = job.title;
+        const mode = document.createElement('small');
+        mode.hidden = job.state === 'completed';
+        mode.textContent = job.mode === 'local' || job.local_exception ? 'Local only' : 'Venus library';
+        const state = document.createElement('div');
+        const delivery = job.mode === 'local' || job.local_exception ? 'locally' : 'to Venus';
+        const count = job.complete + '/' + job.files + (job.files === 1 ? ' file' : ' files') + ' delivered ' + delivery;
+        state.textContent = job.state === 'completed' && job.files > 0 && job.label !== 'Duplicate'
+            ? (modernQueue() && job.files === 1 ? job.label : count) : job.label;
+        const detail = document.createElement('small');
+        detail.textContent = job.error || job.detail || '';
+        detail.hidden = !detail.textContent;
+        if (modernQueue() && !mode.hidden && job.state !== 'cancelled') {
+            mode.hidden = true;
+            state.textContent += ' · ' + (job.mode === 'local' || job.local_exception ? 'Local only' : 'Venus');
+        }
+        row.append(title, mode, state, detail);
+        if (job.files > 1 && job.state === 'processing') {
+            const ready = job.ready ?? job.complete ?? 0;
+            const bar = document.createElement('progress');
+            bar.max = job.files; bar.value = ready; bar.setAttribute('aria-label','Files prepared');
+            state.textContent += ' · ' + ready + '/' + job.files + ' ready';
+            row.append(bar);
+        }
+        if (['completed','failed','cancelled'].includes(job.state) && job.updated) {
+            const date = document.createElement('small'); date.textContent = new Date(job.updated * 1000).toLocaleString(); row.append(date);
+        }
+        function action(label, path, confirmText) {
+            const button = document.createElement('button'); button.textContent = label;
+            button.addEventListener('click', async () => {
+                if (confirmText && !window.confirm(confirmText)) return;
+                button.disabled = true;
+                try { await panelAction(path, {id:job.id}); }
+                finally { button.disabled = false; }
+            });
+            row.append(button);
+        }
+        if (job.state === 'failed' || job.state === 'waiting_venus' && job.error) {
+            action(job.state === 'waiting_venus' ? 'Retry transfer' : 'Retry this job', '/retry');
+        }
+        if (modernQueue() && job.state === 'queued') {
+            action('Move to front','/first');
+            if (job.can_cancel) action('Cancel','/cancel','Remove this pending job? No files will be deleted.');
+        }
+        if (job.can_send && !(destinationFlags(job.media_key) & 2)) {
+            action('Send to Venus','/send-to-venus','Send the verified M4A to Venus and keep your local copy?');
+        }
+        row.dataset.state = job.state;
+        return row;
+    }
+
+    // Preserve focus, scroll and event handlers across identical snapshots.
+    function renderRows(list, jobs, empty) {
+        if (!jobs.length) {
+            if (list.childElementCount || list.textContent !== empty) list.textContent = empty;
+            return;
+        }
+        if (!list.childElementCount) list.textContent = '';
+        const existing = new Map(Array.from(list.children, row => [row.dataset.id,row]));
+        jobs.forEach((job,index) => {
+            const id = job.id || String(index);
+            const signature = JSON.stringify(job);
+            let row = existing.get(id);
+            if (!row || row._signature !== signature) {
+                const next = queueRow(job);
+                next.dataset.id = id; next._signature = signature;
+                if (row) row.replaceWith(next);
+                row = next;
+            }
+            if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+            existing.delete(id);
+        });
+        for (const row of existing.values()) row.remove();
+    }
+
+    async function browse(snapshot) {
+        const date = input => input.value ? new Date(input.value + 'T00:00:00') : null;
+        const from = date(field('from')), until = date(field('until'));
+        if (until) until.setDate(until.getDate()+1);
+        const data = {view, offset:browsePage * 30, query:field('search').value.trim(), mode:field('filter').value,
+            from:from?.getTime()/1000 || 0, until:until?.getTime()/1000 || 0, archive:field('archive').checked};
+        const key = JSON.stringify([data, snapshot.history_count, snapshot.current_count, snapshot.download_revision,
+            view === 'queue' ? snapshot.jobs : snapshot.issues?.map(j=>[j.id,j.updated])]);
+        if (key === browseKey) return;
+        browseKey = key;
+        const epoch = ++browseEpoch;
+        const list = field(view === 'queue' ? 'jobs' : 'history-jobs');
+        try {
+            const result = await helperRequest('/browse',data,()=>false);
+            if (epoch !== browseEpoch) return;
+            if (!result.jobs.length && browsePage) { browsePage--; return browse(snapshot); }
+            renderRows(list,result.jobs,'No matching downloads.');
+            field('previous').disabled = !browsePage;
+            field('next').disabled = !result.more;
+            field('page').textContent = 'Page ' + (browsePage + 1);
+            field('pages').hidden = !result.more && !browsePage;
+        } catch (error) {
+            if (epoch === browseEpoch) { browseKey = ''; queueMessage(error.message,true); }
+        }
+    }
+
+    function drawLists(snapshot) {
+        const jobs = snapshot.jobs || [];
+        const current = jobs.filter(job => ['queued','downloading','processing','waiting_venus'].includes(job.state));
+        const history = jobs.filter(job => ['completed','failed','cancelled'].includes(job.state));
+        const total = snapshot.current_count ?? current.length;
+        const count = snapshot.history_count ?? history.length;
+        const enhanced = modernQueue();
+        field('nav').hidden = !enhanced;
+        field('filters').hidden = !enhanced;
+        field('history-title').textContent = 'History' + (count ? ' · latest ' + Math.min(10, history.length) + ' of ' + count : ' · empty');
+        field('history-title').hidden = enhanced;
+        field('clear-completed').hidden = !(snapshot.completed_history_count ?? history.filter(job => job.state !== 'failed').length);
+        field('clear-failed').hidden = !(snapshot.failed_history_count ?? history.filter(job => job.state === 'failed').length);
+        field('retry-failed').hidden = !(snapshot.retryable_count > 0) || (enhanced && view !== 'issues');
+        field('retry-failed').textContent = 'Retry failed jobs (' + (snapshot.retryable_count || 0) + ')';
+        field('queue-count').textContent = total || '';
+        field('issue-count').textContent = snapshot.issues?.length || '';
+        if (!enhanced) {
+            field('history').hidden = field('queue-body').hidden = field('settings').hidden = false;
+            renderRows(field('history-jobs'), history.slice(0,10),'No visible history.');
+            const list = field('jobs');
+            renderRows(list, current,'No current downloads.');
+            if (total > current.length) {
+                const more = document.createElement('small');
+                more.textContent = 'Showing ' + current.length + ' of ' + total + ' current jobs.';
+                list.append(more);
+            }
+            return;
+        }
+        if (field('panel').hidden) return;
+        if (view !== 'history' && (view !== 'queue' || total <= 60) && browseKey) { browseKey = ''; browsePage = 0; browseEpoch++; }
+        field('history').hidden = view !== 'history';
+        field('settings').hidden = view !== 'settings';
+        field('queue-body').hidden = view !== 'queue';
+        field('issues-body').hidden = view !== 'issues';
+        if (view === 'history' || (view === 'queue' && total > 60)) {
+            field('waiting').hidden = field('transfer').hidden = true;
+            browse(snapshot);
+            return;
+        }
+        field('pages').hidden = true;
+        if (view === 'issues') renderRows(field('issues'),snapshot.issues || [],'Nothing needs attention.');
+        if (view !== 'queue') return;
+        const waiting = current.filter(job => job.state === 'waiting_venus' && !job.error && job.label !== 'Transferring to Venus');
+        const main = current.filter(job => job.state !== 'waiting_venus' || job.label === 'Transferring to Venus');
+        renderRows(field('jobs'), main, waiting.length ? '' : 'No current downloads.');
+        field('waiting').hidden = !waiting.length;
+        field('waiting-title').textContent = waiting.length + (snapshot.venus ? ' ready to transfer' : ' waiting for Venus') + ' · saved on this Mac';
+        if (field('waiting').open) renderRows(field('waiting-list'),waiting,'');
+        field('waiting-note').textContent = snapshot.venus ? '' : (snapshot.note || '').replace(/^\d+ prepared job\(s\) saved locally\.\s*/,'');
+        field('transfer').hidden = !waiting.length || !snapshot.venus || snapshot.active || snapshot.paused;
     }
 
     function renderQueue(snapshot) {
         queueLastSnapshot = snapshot;
         syncDownloadedRecords(snapshot.download_revision);
-        queuePanel.querySelector('[data-account-save]').disabled = accountSaving || !!snapshot.active;
-        queuePanel.querySelector('[data-account-busy]').hidden = !snapshot.active;
+        updateJobIcons(snapshot);
+        field('account-save').disabled = !!(accountSaving || snapshot.active);
+        field('account-busy').hidden = !snapshot.active;
         queueSleepAt = typeof snapshot.idle_remaining === 'number' ? performance.now() + snapshot.idle_remaining * 1000 : 0;
         updateHelperCountdown();
-        const jobs = snapshot.jobs || [];
-        const current = jobs.filter(job => ['queued', 'downloading', 'processing', 'waiting_venus'].includes(job.state));
-        const history = jobs.filter(job => ['completed', 'failed', 'cancelled'].includes(job.state));
-        const active = snapshot.current_count ?? current.length;
-        // Historical failures belong in history, not a permanent new-error badge.
-        queuePanel.querySelector('[data-toggle]').textContent = 'Downloads' + (active ? ' · ' + active : '');
-        queuePanel.querySelector('[data-venus]').hidden = !!snapshot.venus;
-        const venusButton = queuePanel.querySelector('[data-connect]');
-        venusButton.textContent = snapshot.venus ? 'Venus Connected' : 'Venus Disconnected';
-        venusButton.disabled = !!snapshot.venus;
-        venusButton.style.color = snapshot.venus ? '#a6f3c8' : '';
-        venusButton.title = snapshot.venus ? 'Venus is already connected.' : 'Click to connect to Venus.';
-        queuePanel.querySelector('[data-pause]').textContent = snapshot.paused ? 'Resume queue' : 'Pause after current job';
+        field('wake').hidden = true;
+        field('venus').hidden = !!snapshot.venus || (loaderConfig.localOnly && !snapshot.waiting_count);
+        const connect = field('connect');
+        connect.textContent = snapshot.venus ? 'Venus Connected' : 'Venus Disconnected';
+        connect.disabled = !!snapshot.venus;
+        connect.hidden = !!snapshot.venus || (loaderConfig.localOnly && !snapshot.waiting_count);
+        connect.title = snapshot.venus ? 'Venus is already connected.' : 'Click to connect to Venus.';
+        if (modernQueue() && !snapshot.venus) connect.textContent = 'Connect Venus';
+        field('pause').textContent = snapshot.paused ? 'Resume queue' : modernQueue() ? 'Pause after job' : 'Pause after current job';
+        field('pause').hidden = !snapshot.paused && !snapshot.active && !snapshot.current_count;
         const note = snapshot.venus && snapshot.note === 'Venus connected' ? '' : snapshot.note;
-        queuePanel.querySelector('[data-message]').textContent = snapshot.paused ? 'Queue saved and paused.'
+        field('message').textContent = snapshot.paused ? 'Queue saved and paused.'
+            : modernQueue() ? (!snapshot.venus && !snapshot.waiting_count && !loaderConfig.localOnly ? note : '')
             : note || (snapshot.active ? 'Working · safe to close this page.' : 'No active work · helper will exit automatically.');
-        queuePanel.querySelector('[data-message]').style.color = '';
-        const list = queuePanel.querySelector('[data-jobs]');
-        const historyList = queuePanel.querySelector('[data-history-jobs]');
-        list.replaceChildren();
-        historyList.replaceChildren();
-        const count = snapshot.history_count ?? history.length;
-        queuePanel.querySelector('[data-history-title]').textContent = 'History' + (count ? ` · latest ${Math.min(10, history.length)} of ${count}` : ' · empty');
-        queuePanel.querySelector('[data-clear-completed]').hidden = !(snapshot.completed_history_count ?? history.filter(job => job.state !== 'failed').length);
-        queuePanel.querySelector('[data-clear-failed]').hidden = !(snapshot.failed_history_count ?? history.filter(job => job.state === 'failed').length);
-        const retryAll = queuePanel.querySelector('[data-retry-failed]');
-        retryAll.hidden = !(snapshot.retryable_count > 0);
-        retryAll.textContent = `Retry failed jobs (${snapshot.retryable_count || 0})`;
-        for (const job of [...current, ...history.slice(0, 10)]) {
-            const row = document.createElement('article');
-            const title = document.createElement('strong'); title.textContent = job.title;
-            const mode = document.createElement('small');
-            mode.hidden = job.state === 'completed';
-            mode.textContent = job.local_exception ? 'Local exception · no Venus or Music import'
-                : job.mode === 'local' ? 'Local only' : 'Venus library';
-            const state = document.createElement('div');
-            const delivery = job.mode === 'local' || job.local_exception ? 'locally' : 'to Venus';
-            const fileCount = `${job.complete}/${job.files} ${job.files === 1 ? 'file' : 'files'} delivered ${delivery}`;
-            state.textContent = job.state === 'completed' && job.files > 0 && job.label !== 'Duplicate' ? fileCount : job.label;
-            const detail = document.createElement('small');
-            detail.textContent = job.error || job.detail || (job.files > 1 && job.state !== 'completed' ? fileCount : '');
-            detail.hidden = !detail.textContent;
-            row.append(title, mode, state, detail);
-            const isHistory = ['completed','failed','cancelled'].includes(job.state);
-            if (isHistory && job.updated) {
-                const date = document.createElement('small'); date.textContent = new Date(job.updated * 1000).toLocaleString(); row.append(date);
-            }
-            if (job.state === 'failed' || job.state === 'waiting_venus' && job.error) {
-                const retry = document.createElement('button'); retry.textContent = job.state === 'waiting_venus' ? 'Retry transfer' : 'Retry this job';
-                retry.addEventListener('click', () => panelAction('/retry', { id: job.id }));
-                row.append(retry);
-            }
-            (isHistory ? historyList : list).append(row);
-        }
-        if (!current.length) list.textContent = 'No current downloads.';
-        else if (active > current.length) {
-            const more = document.createElement('small'); more.textContent = `Showing ${current.length} of ${active} current jobs.`; list.append(more);
-        }
-        if (!history.length) historyList.textContent = 'No visible history.';
+        field('message').style.color = '';
+        field('online').textContent = snapshot.venus ? 'Venus connected' : 'Helper online';
+        drawLists(snapshot);
         updateQueueAttention();
     }
 
@@ -1288,8 +1528,9 @@
         // longer publish queue or connection state, even if this poll fails.
         queuePollStarted = true;
         try {
-            const snapshot = await helperRequest('/jobs', undefined, isCurrent);
+            const snapshot = await helperRequest(modernQueue() ? '/summary' : '/jobs', undefined, isCurrent);
             if (!isCurrent()) return;
+            if (!document.hidden && !field('panel').hidden) positionQueue();
             queueRetryPending = false;
             queueRetryAttempt = 0;
             renderQueue(snapshot);
@@ -1300,6 +1541,11 @@
             queueRetryPending = (refreshAfterAction || queueHasActiveWork() || queueRetryPending) && queueRetryAttempt < QUEUE_RETRY_DELAYS.length;
             if (queueRetryPending) queueRetryAttempt++;
             queueLastSnapshot = null;
+            browseEpoch++; browseKey = '';
+            field('wake').hidden = !loaderConfig.getHelperToken?.();
+            field('online').textContent = '';
+            field('pause').hidden = field('connect').hidden = field('transfer').hidden = field('venus').hidden = true;
+            field('sleep').hidden = true;
             queueSleepAt = 0;
             window.clearTimeout(queueSleepTimer);
             queuePanel.querySelector('[data-sleep]').textContent = 'Helper asleep or unavailable.';
@@ -1328,7 +1574,12 @@
     }
 
     async function panelAction(path, data = {}) {
-        try { await queueAPI(path, data); await refreshQueueAfterAction(); }
+        try {
+            await queueAPI(path, data);
+            browseKey = ''; browseEpoch++;
+            if (path === '/send-to-venus') { setView('queue'); showStatus('Transfer queued · original kept'); }
+            await refreshQueueAfterAction();
+        }
         catch (error) { queueMessage(error.message, true); }
     }
 
@@ -1368,6 +1619,55 @@
         }
     }
 
+    function positionQueue() {
+        if (!queueHost || field('panel').hidden) return;
+        const player = document.querySelector(PLAYER_SELECTOR);
+        const top = player?.getBoundingClientRect?.().top;
+        const bottom = top > 100 && top <= innerHeight ? top : innerHeight - 100;
+        queueHost.style.setProperty('--queue-height', Math.max(60,bottom - 106) + 'px');
+    }
+
+    async function queueBatch() {
+        const input = field('links'), summary = field('batch-result'), add = field('add');
+        const unique = new Map(), invalid = [];
+        let duplicates = 0;
+        for (const [index, line] of input.value.split(/\r?\n/).entries()) {
+            if (!line.trim()) continue;
+            const media = /^https?:\/\//i.test(line.trim()) && getBeatportMediaUrl(line);
+            if (!media || media.id.length > 20) { invalid.push(index + 1); continue; }
+            if (unique.has(mediaKey(media))) duplicates++;
+            else unique.set(mediaKey(media), media);
+        }
+        const problems = invalid.length ? 'Invalid lines: ' + invalid.slice(0,12).join(', ') + (invalid.length > 12 ? '…' : '') : '';
+        summary.textContent = problems;
+        if (!unique.size || unique.size > 5000) {
+            summary.textContent = problems || 'Supply 1–5000 Beatport links.'; return;
+        }
+        if ((invalid.length || [...unique.values()].some(m => m.type === 'artist' || m.type === 'label')) &&
+            !window.confirm([problems,'Queue ' + unique.size + ' valid links, including any entire catalogs?'].filter(Boolean).join(' '))) return;
+        const mode = loaderConfig.localOnly ? 'local' : 'library';
+        add.disabled = input.disabled = true;
+        try {
+            const result = await queueAPI('/jobs',{urls:[...unique.values()].map(m=>m.url),mode});
+            let pending = 0, saved = 0, retried = 0;
+            for (const [key,media] of unique) {
+                const outcome = result.outcomes?.[key];
+                if (outcome === 'pending') pending++;
+                if (outcome === 'saved') saved++;
+                if (outcome === 'retried') retried++;
+                if (outcome === 'queued' || outcome === 'retried') recordSubmission(media);
+            }
+            const added = result.added ?? unique.size;
+            summary.textContent = [[added-retried,'queued'],[retried,'retried'],[pending,'already queued'],[saved,'already saved'],
+                [duplicates,duplicates === 1 ? 'duplicate' : 'duplicates'],[invalid.length,'invalid'],[unique.size-added-pending-saved,'not added']]
+                .filter(([n])=>n>0).map(([n,label])=>n+' '+label).join(' · ');
+            const lines = input.value.split(/\r?\n/);
+            input.value = invalid.map(n=>lines[n-1]).join('\n');
+            refreshQueueAfterAction();
+        } catch (error) { summary.textContent = error.message; }
+        finally { add.disabled = input.disabled = false; }
+    }
+
     function ensureQueuePanel() {
         if (queuePanel) return;
         queueHost = document.createElement('div');
@@ -1395,25 +1695,95 @@
             input,textarea { background:#0e1712;color:#f0f7f3;border:1px solid #526258;border-radius:4px;padding:7px; }
             article { border-top:1px solid #36493d;padding:10px 0;overflow-wrap:anywhere; } article strong { font-weight:600; }
             [data-message] { margin:8px 0; } details { margin-top:10px; } summary { cursor:pointer; }
-            @media(pointer:coarse) { button,select { min-height:44px; } }
+            [data-toggle] { background:#141e1b;border-color:#41514a;font-weight:600;border-radius:22px;padding:9px 13px;box-shadow:0 4px 14px #0004; }
+            [data-toggle]::after { content:'  ·  ' attr(data-destination);white-space:pre;color:#8af0be; }
+            [data-toggle][data-destination="Local only"]::after { color:#ffdf9a; }
+            [data-toggle].needs-attention::after { color:inherit; }
+            [data-once] { position:fixed;pointer-events:auto;display:grid;gap:5px;padding:9px;background:#151d1a;
+              border:1px solid #41514a;box-shadow:0 8px 22px #0007;border-radius:12px;font:13px system-ui; }
+            [data-once] small { padding:0 4px; }
+            section { width:min(372px,calc(100vw - 16px));padding:0 14px 10px;background:#151c1a;border-radius:15px;
+              max-height:min(max(90px,calc(100dvh - 250px)),var(--queue-height,100dvh));overflow:auto;overscroll-behavior:contain; }
+            section button { font-size:12px;padding:6px 9px;border-radius:8px;border:1px solid transparent;background:#29352f; }
+            section button:hover:not(:disabled) { background:#364b42; } button:disabled { opacity:.55;cursor:default; }
+            section { display:flex;flex-direction:column; }
+            [data-top] { flex:none;background:#151c1a;padding:10px 0 0; }
+            [data-scroll] { overflow:auto;overscroll-behavior:contain;min-height:44px;scrollbar-width:thin;scrollbar-color:#48564f transparent; }
+            [data-scroll] > button:not([hidden]) { margin:5px 0; }
+            [data-scroll] > button[data-wake] { color:#91f6bf; }
+            [data-scroll] .actions { margin-top:8px; }
+            .foot { flex:none; } .foot button { padding:6px 7px; }
+            header strong { font-size:16px;letter-spacing:-.35px; }
+            header button { background:none;font-size:14px;min-width:28px; }
+            [data-nav],.route,.routes,.foot,.dates,[data-pages] { display:flex;align-items:center;gap:6px;flex-wrap:wrap; }
+            .route,.foot { justify-content:space-between;font-size:12px;color:#b9c8c0; }
+            .routes { padding:3px;gap:2px;border-radius:10px;background:#26312d; }
+            .routes button { background:none; }
+            .routes button[aria-pressed=true],article button,[data-connect] { background:#1a4332;color:#91f6bf; }
+            [data-nav] { margin-top:5px;border-bottom:1px solid #314039;gap:12px; }
+            [data-nav] button { background:none;padding:9px 0;border-radius:0;color:#afbeb7;border-bottom:2px solid transparent; }
+            [data-nav] [aria-pressed=true] { color:#fff;border-bottom-color:#47eca1; }
+            [data-nav] span:not(:empty) { background:#314039;color:#cdf7df;border-radius:6px;padding:2px 5px; }
+            [data-nav] [data-issue-count]:not(:empty) { color:#ffaaa6;background:#4d2927; }
+            [data-message]:empty,[data-online]:empty { display:none; }
+            article { padding:11px 0; } article:first-child { border-top:none; }
+            article strong { display:block;font-size:14px;line-height:1.35; }
+            article button { margin:5px 5px 0 0; }
+            article[data-state=failed] div,[data-issues] article div { color:#ffa09a; }
+            article[data-state=processing] div,article[data-state=downloading] div { color:#79ebb1; }
+            progress { appearance:none;display:block;width:100%;height:4px;margin-top:7px;border:0;border-radius:3px;overflow:hidden;background:#34433e; }
+            progress::-webkit-progress-bar { background:#34433e; }
+            progress::-webkit-progress-value { background:#50e5a2; }
+            progress::-moz-progress-bar { background:#50e5a2; }
+            @media(max-height:500px) { [data-top] { padding-top:4px; } section { display:block; } [data-scroll] { overflow:visible; } }
+            [data-waiting] { padding:9px 0;color:#ecce8d; }
+            .dates label { flex:1;min-width:105px; }
+            [data-archive] { width:auto; }
+            [data-pages] { justify-content:center; }
+            .foot { margin-top:10px;border-top:1px solid #304139;padding-top:9px; }
+            [data-queue-body]:not([hidden]) { padding-top:8px; }
+            [data-online] { color:#a2dfbf; }
+            [data-settings] { padding:5px 0; }
+            @media(pointer:coarse) { button,select { min-height:44px;min-width:44px; } }
           </style>
+          <div data-once hidden role="group" aria-label="Download once"><small>This download only</small>
+            <button data-target="library">Download to Venus</button><button data-target="local">Download locally</button>
+          </div>
           <button type="button" data-toggle aria-expanded="false">Downloads</button>
           <section data-panel hidden aria-label="Beatport download queue">
-            <header><strong>Beatport downloads</strong><button type="button" data-side aria-label="Move panel to other side">⇄</button><button type="button" data-close>Collapse</button></header>
-            <label>New downloads<select data-mode><option value="library">Venus library</option><option value="local">Local only</option></select></label>
-            <small data-venus hidden>Connecting requires home Wi-Fi.</small>
+            <div data-top>
+              <header><strong>Downloads</strong><button data-side aria-label="Move panel to other side">⇄</button><button data-close aria-label="Collapse downloads">−</button></header>
+              <div class="route">New downloads<div class="routes" role="group" aria-label="New download destination"><button data-route="library">Venus</button><button data-route="local">Local only</button></div></div>
+              <div data-nav hidden role="group" aria-label="Queue views">
+                <button data-view="queue" aria-pressed="true">Queue <span data-queue-count></span></button>
+                <button data-view="issues" aria-pressed="false">Issues <span data-issue-count></span></button>
+                <button data-view="history" aria-pressed="false">History</button>
+                <button data-view="settings" aria-pressed="false">More</button>
+              </div>
+            </div>
+            <div data-scroll>
             <small data-pairing-status></small>
             <button type="button" data-auto-pair>Pair this browser</button>
             <div data-message role="status" aria-live="polite">Start the helper to see your saved queue.</div>
-            <small data-sleep hidden></small>
-            <div class="actions"><button type="button" data-wake>Start / reconnect</button><button type="button" data-pause>Pause after current job</button><button type="button" data-connect disabled>Venus · not checked</button><button type="button" data-retry-failed hidden>Retry failed jobs</button></div>
-            <div data-jobs></div>
+            <button data-wake>Start / reconnect</button><button data-retry-failed hidden>Retry failed jobs</button>
+            <div data-queue-body><div data-jobs></div>
+              <details data-waiting hidden><summary data-waiting-title></summary><small data-waiting-note></small><div data-waiting-list></div></details>
+              <button data-transfer hidden>Transfer prepared files</button>
+            </div>
+            <div data-issues-body hidden><div data-issues></div></div>
             <details data-history><summary data-history-title>History</summary>
               <div class="actions"><button type="button" data-clear-completed hidden>Clear completed</button><button type="button" data-clear-failed hidden>Clear failed</button></div>
-              <small>Only the 10 latest entries are shown. Clearing hides finished and failed jobs; files and the retry log stay untouched.</small>
+              <div data-filters hidden>
+                <input type="search" data-search maxlength="120" placeholder="Search artist, track or release" aria-label="Search history">
+                <select data-filter aria-label="Filter destination"><option value="">All destinations</option><option value="library">Venus</option><option value="local">Local only</option></select>
+                <div class="dates"><label>From<input type="date" data-from></label><label>Through<input type="date" data-until></label></div>
+                <label><input type="checkbox" data-archive> Include cleared entries</label>
+              </div>
               <div data-history-jobs></div>
             </details>
-            <details><summary>Add a list of links</summary><label>One Beatport URL per line<textarea data-links rows="4"></textarea></label><button type="button" data-add>Queue list</button></details>
+            <div data-pages hidden><button data-previous>Previous</button><span data-page></span><button data-next>Next</button></div>
+            <div data-settings>
+            <details><summary>Add a list of links</summary><label>One Beatport URL per line<textarea data-links rows="4"></textarea></label><button type="button" data-add>Queue list</button><small data-batch-result role="status"></small></details>
             <details data-account><summary>Beatport account</summary>
               <small>Changes the local downloader only, for both download modes. Saved passwords are never displayed. Login is checked by your next download.</small>
               <small data-account-busy hidden>A job is running. Use Pause after current job, then save when it finishes.</small>
@@ -1425,6 +1795,10 @@
             <details data-pair><summary>Advanced connection settings</summary><button type="button" data-repair-pair>Pair this browser again</button>
               <small>Automatic setup opens your private local installer. Manual code entry is only a fallback.</small>
               <label>Private pairing code<input data-token type="password" autocomplete="off" spellcheck="false"></label><button type="button" data-save>Save pairing</button></details>
+            </div>
+            </div>
+            <div class="foot"><div><small data-online></small><small data-sleep hidden></small><small data-venus hidden>Home Wi-Fi required</small></div>
+              <button data-connect disabled hidden>Venus · not checked</button><button data-pause hidden>Pause after current job</button></div>
           </section>`;
         const find = selector => queuePanel.querySelector(selector);
         pairingStatus(loaderConfig.getHelperToken?.() ? 'saved' : 'missing');
@@ -1458,18 +1832,65 @@
         for (const kind of ['completed','failed']) find(`[data-clear-${kind}]`).addEventListener('click', () => {
             if (window.confirm(`Clear ${kind} entries from history? Downloaded files, saved jobs and the retry log will be kept. Unfinished transfers stay visible.`)) panelAction(`/history/clear-${kind}`);
         });
-        find('[data-mode]').value = loaderConfig.localOnly ? 'local' : 'library';
-        find('[data-mode]').addEventListener('change', event => loaderConfig.setLocalOnly(event.target.value === 'local'));
-        loaderConfig.onModeChange?.(() => { find('[data-mode]').value = loaderConfig.localOnly ? 'local' : 'library'; });
+        function displayRoute() {
+            const route = loaderConfig.localOnly ? 'local' : 'library';
+            for (const button of queuePanel.querySelectorAll('[data-route]')) {
+                button.setAttribute('aria-pressed', String(button.dataset.route === route));
+            }
+            field('toggle').dataset.destination = loaderConfig.localOnly ? 'Local only' : 'Venus';
+            if (queueLastSnapshot) {
+                field('venus').hidden = field('connect').hidden = !!queueLastSnapshot.venus || (loaderConfig.localOnly && !queueLastSnapshot.waiting_count);
+                updateQueueAttention();
+            }
+        }
+        for (const button of queuePanel.querySelectorAll('[data-route]')) {
+            button.addEventListener('click', () => { loaderConfig.setLocalOnly(button.dataset.route === 'local'); displayRoute(); });
+        }
+        displayRoute();
+        loaderConfig.onModeChange?.(displayRoute);
+        for (const button of queuePanel.querySelectorAll('[data-view]')) {
+            button.addEventListener('click', () => setView(button.dataset.view));
+        }
+        for (const button of queuePanel.querySelectorAll('[data-target]')) {
+            button.addEventListener('click', event => {
+                field('once').hidden = true;
+                const selection = pendingIcon;
+                pendingIcon = null;
+                if (!selection || !selection.icon.isConnected || selection.key !== mediaKey(selection.icon._tmBeatportMedia)) return;
+                handleMediaAction(event, selection.icon._tmBeatportMedia, selection.icon, button.dataset.target);
+                selection.icon.focus({preventScroll:true});
+            });
+        }
+        field('transfer').addEventListener('click', () => panelAction('/connect'));
+        field('waiting').addEventListener('toggle', () => { if (queueLastSnapshot) drawLists(queueLastSnapshot); });
+        field('filters').addEventListener('input', () => {
+            window.clearTimeout(searchTimer);
+            browseEpoch++; browseKey = ''; browsePage = 0;
+            searchTimer = window.setTimeout(() => {
+                if (modernQueue() && view === 'history' && !field('panel').hidden) browse(queueLastSnapshot);
+            },200);
+        });
+        for (const [key, step] of [['previous',-1],['next',1]]) field(key).addEventListener('click', () => {
+            if (!modernQueue()) return;
+            browsePage = Math.max(0,browsePage+step);
+            browse(queueLastSnapshot);
+        });
+        const sideKey = 'beatport.panelSide.v1';
+        function movePanel(left) {
+            queueHost.style.right = left ? 'auto' : '8px'; queueHost.style.left = left ? '8px' : 'auto';
+        }
+        if (typeof GM_getValue === 'function') movePanel(GM_getValue(sideKey, 'right') === 'left');
+        window.addEventListener('resize', positionQueue, {passive:true});
         find('[data-toggle]').addEventListener('click', () => setQueueOpen(find('[data-panel]').hidden));
         find('[data-close]').addEventListener('click', () => setQueueOpen(false));
         find('[data-side]').addEventListener('click', () => {
             const left = queueHost.style.right !== 'auto';
-            queueHost.style.right = left ? 'auto' : '8px'; queueHost.style.left = left ? '8px' : 'auto';
+            movePanel(left);
+            if (typeof GM_setValue === 'function') GM_setValue(sideKey, left ? 'left' : 'right');
         });
         find('[data-wake]').addEventListener('click', () => {
             if (!loaderConfig.getHelperToken?.()) { pairingStatus('missing'); queueMessage('Click Pair this browser for automatic setup.', true); return; }
-            wakeQueue().then(() => helperRequest('/resume', {})).then(refreshQueueAfterAction).catch(error => queueMessage(error.message, true));
+            wakeQueue().then(refreshQueueAfterAction).catch(error => queueMessage(error.message, true));
         });
         find('[data-save]').addEventListener('click', () => {
             const token = find('[data-token]').value.trim();
@@ -1480,16 +1901,12 @@
         });
         find('[data-pause]').addEventListener('click', () => panelAction(queueLastSnapshot?.paused ? '/resume' : '/pause'));
         find('[data-connect]').addEventListener('click', () => panelAction('/connect'));
-        find('[data-add]').addEventListener('click', () => {
-            const urls = find('[data-links]').value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-            if (!urls.length) return queueMessage('Paste at least one Beatport link.', true);
-            queueAPI('/jobs', { urls, mode: loaderConfig.localOnly ? 'local' : 'library' }).then(() => {
-                find('[data-links]').value = ''; queueMessage('List queued'); refreshQueueAfterAction();
-            }).catch(error => queueMessage(error.message, true));
-        });
+        find('[data-add]').addEventListener('click', queueBatch);
         // Typing in our controls must not trigger Beatport's keyboard player shortcuts.
         queuePanel.addEventListener('keydown', event => { if (event.key === 'Escape') setQueueOpen(false); event.stopPropagation(); });
-        window.addEventListener('pointerdown', event => { if (!event.composedPath().includes(queueHost)) setQueueOpen(false); }, { passive:true });
+        window.addEventListener('pointerdown', event => {
+            if (!event.composedPath().includes(queueHost) && (!field('panel').hidden || !field('once').hidden)) setQueueOpen(false);
+        }, { passive:true });
         window.addEventListener('keydown', event => { if (event.key === 'Escape') setQueueOpen(false); });
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) suspendQueuePolling();
@@ -1511,7 +1928,9 @@
         if (loaderConfig.getHelperToken?.()) {
             const isCurrent = () => !queuePollStarted && !queueRefreshPending;
             helperRequest('/jobs', undefined, isCurrent).then(snapshot => {
-                if (isCurrent()) renderQueue(snapshot);
+                if (!isCurrent()) return;
+                renderQueue(snapshot);
+                if (queueHasActiveWork() && !document.hidden && !queuePageHidden) queuePollTimer = window.setTimeout(pollQueue,1500);
             }).catch(() => {});
         }
     }

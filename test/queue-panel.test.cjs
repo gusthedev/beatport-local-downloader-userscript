@@ -81,6 +81,151 @@ function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads 
     return {w,shadow,requests,downloads,revoked,storageTab,setDownloads(value){downloadRecords=value;},setSnapshot(value){snapshot={...snapshot,...value};},async settle(){for(let i=0;i<12;i++)await Promise.resolve();}};
 }
 
+function enhanced(t,initial={},respond=()=>null,storage=sharedStorage()) {
+    const h=setup(t,storage);
+    const data={panel_version:2,active:false,paused:false,jobs:[],issues:[],...initial};
+    const original=h.w.GM_xmlhttpRequest;
+    h.w.GM_xmlhttpRequest=r=>{
+        const route=new URL(r.url).pathname;
+        const reply=respond(route,r) ?? (r.method==='GET' && ['/jobs','/summary'].includes(route) ? data : null);
+        if (!reply) return original(r);
+        h.requests.push(r);
+        r.onload({status:200,responseText:JSON.stringify(reply)});
+    };
+    const q=selector=>h.shadow.querySelector(selector);
+    q('[data-toggle]').click();
+    return {...h,q,data};
+}
+
+test('a zero-add result is not marked submitted or misreported as queued',async t=>{
+    const storage=sharedStorage();
+    const h=enhanced(t,{},(path,r)=>path==='/jobs' && r.method==='POST'
+        ? {accepted:true,added:0,outcomes:{'track:123':'saved'}} : null,storage);
+    await h.settle();
+    const button=h.w.document.querySelector('article button');
+    button.click(); await h.settle();
+    assert.match(h.w.document.body.parentElement.textContent,/Already saved · Venus/);
+    assert.equal(button.disabled,false);
+    assert.doesNotMatch(button.title,/Submitted/);
+    assert(!storage.writes.some(change=>change.key.includes('submission.v1.track:123')));
+});
+
+test('compact queue keeps keyboard focus, lists archived issues, and loads history only when requested',async t=>{
+    const failed={id:'1'.repeat(32),media_key:'track:123',title:'Timed out',updated:Date.now()/1000+2,state:'failed',mode:'local',label:'Needs attention'};
+    const h=enhanced(t,{active:true,issues:[failed],retryable_count:1,history_count:0},p=>p==='/browse'?{jobs:[],more:false}:null);
+    await h.settle();
+    assert.equal(h.q('[data-issue-count]').textContent,'1');
+    assert.equal(h.w.document.querySelector('article button').textContent,'!');
+    h.q('[data-view=issues]').click();
+    const retry=h.q('[data-issues] button');retry.focus();
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));await h.settle();
+    assert.equal(h.shadow.activeElement,retry);
+    assert.equal(h.requests.filter(r=>r.url.endsWith('/browse')).length,0);
+    h.q('[data-view=history]').click();await h.settle();
+    assert.equal(h.requests.filter(r=>r.url.endsWith('/browse')).length,1);
+    h.q('[data-close]').click();
+    assert(!h.q('[data-toggle]').classList.contains('needs-attention'));
+    assert.equal(h.q('[data-toggle]').dataset.destination,'Venus');
+});
+
+test('destination override queues only that track locally and does not switch the preference',async t=>{
+    const storage=sharedStorage();
+    const h=enhanced(t,{},()=>null,storage);await h.settle();
+    const icon=h.w.document.querySelector('article button');
+    icon.dispatchEvent(new h.w.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+    assert.equal(h.q('[data-once]').hidden,false);
+    h.q('[data-target=local]').click();await h.settle();
+    const post=h.requests.find(r=>r.method==='POST'&&r.url.endsWith('/jobs'));
+    assert.equal(JSON.parse(post.data).mode,'local');
+    assert.equal(h.w.BEATPORTDL_CONFIG.localOnly,false);
+    h.q('[data-route=local]').click();assert.equal(h.q('[data-toggle]').dataset.destination,'Local only');
+    h.q('[data-side]').click();
+    assert.equal(storage.get('beatport.panelSide.v1'),'left');
+    const other=setup(t,storage);
+    assert.equal(other.w.document.getElementById('tm-beatportdl-queue').style.left,'8px');
+});
+
+test('batch counts distinct media, saved items, duplicates and rejected lines',async t=>{
+    const h=enhanced(t,{},(path,r)=>path==='/jobs'&&r.method==='POST'
+        ? {added:1,outcomes:{'track:123':'queued','track:456':'saved'}}:null);
+    await h.settle();h.w.confirm=()=>true;
+    h.q('[data-links]').value=['https://www.beatport.com/track/name/123?x=1','https://beatport.com/track/other/123','oops','https://www.beatport.com/track/two/456'].join('\n');
+    h.q('[data-add]').click();await h.settle();
+    assert.equal(h.q('[data-batch-result]').textContent,'1 queued · 1 already saved · 1 duplicate · 1 invalid');
+    assert.equal(h.q('[data-links]').value,'oops');
+    assert.equal(JSON.parse(h.requests.find(r=>r.method==='POST'&&r.url.endsWith('/jobs')).data).urls.length,2);
+});
+
+test('verified destinations survive sleep and change without erasing the checkmark',async t=>{
+    const storage=sharedStorage();
+    let revision=revisionA;
+    const h=enhanced(t,{download_revision:revisionA},p=>p==='/downloads'
+        ? {revision,downloads:[['track:123',Date.now()]],destinations:{'track:123':revision===revisionA?1:2}} : null,storage);
+    await h.settle();
+    const offline=setup(t,storage);
+    assert.equal(offline.w.document.querySelector('article button').textContent,'✓ᴸ');
+    assert.equal(h.w.document.querySelector('article button').dataset.saved,'Local only');
+    revision=revisionB;
+    h.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords(revisionB);await h.settle();
+    assert.equal(h.w.document.querySelector('article button').dataset.saved,'Local and Venus');
+    assert.equal(h.w.document.querySelector('article button').textContent,'✓');
+});
+
+test('failed icon retries its original job without changing the default',async t=>{
+    const issue={id:'9'.repeat(32),media_key:'track:123',mode:'local',state:'failed',error:'Timed out'};
+    const h=enhanced(t,{issues:[issue]}); await h.settle();
+    h.w.confirm=message=>message.includes('Local only');
+    h.w.document.querySelector('article button').click(); await h.settle();
+    assert.deepEqual(JSON.parse(h.requests.find(r=>r.url.endsWith('/retry')).data),{id:issue.id});
+    assert(!h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/jobs')));
+});
+
+test('history search is paged and ignores late responses when changing views',async t=>{
+    const h=enhanced(t,{history_count:45},path=>path==='/browse'?{jobs:[{id:'x',title:'First',state:'completed'}],more:true}:null);
+    await h.settle();const clock=queueClock(h);
+    h.q('[data-view=history]').click();await h.settle();
+    assert.equal(h.q('[data-pages]').hidden,false);
+    h.q('[data-next]').click();await h.settle();
+    assert.equal(JSON.parse(h.requests.at(-1).data).offset,30);
+    const search=h.q('[data-search]'); search.value='test';
+    h.q('[data-filter]').value='local'; h.q('[data-archive]').checked=true;
+    h.q('[data-from]').value='2026-11-09';h.q('[data-until]').value='2026-11-09';
+    let pending;
+    h.w.GM_xmlhttpRequest=request=>{pending=request;};
+    search.dispatchEvent(new h.w.Event('input',{bubbles:true}));
+    await clock.tick(200);
+    const body=JSON.parse(pending.data);
+    assert.equal(body.query,'test');assert.equal(body.mode,'local');assert.equal(body.offset,0);
+    assert.equal(body.archive,true);assert(body.until>body.from);
+    h.q('[data-view=queue]').click();
+    pending.onload({status:200,responseText:JSON.stringify({jobs:[{title:'Late history'}]})});
+    await h.settle();assert.doesNotMatch(h.q('[data-history-jobs]').textContent,/Late history/);
+});
+
+test('groups waiting files and sends only job identifiers for pending actions',async t=>{
+    const jobs=['queued','waiting_venus','waiting_venus'].map((state,i)=>({id:String(i).repeat(32),state,title:'Example '+i,mode:'library',can_cancel:i===0}));
+    const h=enhanced(t,{jobs,current_count:3,waiting_count:2,paused:true});
+    await h.settle();
+    assert.equal(h.q('[data-jobs]').children.length,1);
+    assert.match(h.q('[data-waiting-title]').textContent,/2 waiting/);
+    h.q('[data-waiting]').open=true;h.q('[data-waiting]').dispatchEvent(new h.w.Event('toggle'));
+    assert.equal(h.q('[data-waiting-list]').children.length,2);
+    h.q('[data-jobs] button').click();await h.settle();
+    h.w.confirm=()=>true;h.q('[data-jobs] button:last-child').click();await h.settle();
+    for (const path of ['/first','/cancel']) assert.deepEqual(JSON.parse(h.requests.find(r=>r.url.endsWith(path)).data),{id:jobs[0].id});
+});
+
+test('Send to Venus routes by ID only, preserves default and never posts a new URL',async t=>{
+    const job={id:'a'.repeat(32),state:'completed',mode:'local',title:'A track',can_send:true};
+    const h=enhanced(t,{},p=>p==='/browse'?{jobs:[job],more:false}:null);
+    await h.settle();h.w.confirm=()=>true;
+    h.q('[data-route=local]').click();h.q('[data-view=history]').click();await h.settle();
+    h.q('[data-history-jobs] button').click();await h.settle();
+    assert.deepEqual(JSON.parse(h.requests.find(r=>r.url.endsWith('/send-to-venus')).data),{id:job.id});
+    assert.equal(h.w.BEATPORTDL_CONFIG.localOnly,true);
+    assert(!h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/jobs')));
+});
+
 test('confirmed downloads backfill cleared history and survive sleeping helper and new pages', async t => {
     const storage=sharedStorage(),h=setup(t,storage),revision='b'.repeat(64),stamp=Date.now()-180*86400000;
     h.setDownloads({revision,downloads:[['track:123',stamp],['track:456',stamp]]});
@@ -713,9 +858,10 @@ test('idle countdown displays minutes and seconds without sending keepalive requ
     assert.match(h.shadow.querySelector('[data-sleep]').textContent,/stays awake while working/);
 });
 
-test('Start reconnect resumes pending work without retrying failed downloads', async t => {
+test('Start reconnect observes the queue without resuming or retrying', async t => {
     const h=setup(t);h.shadow.querySelector('[data-wake]').click();await h.settle();
-    assert(h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/resume')));
+    assert(h.requests.some(r=>r.method==='GET'&&r.url.endsWith('/health')));
+    assert(!h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/resume')));
     assert(!h.requests.some(r=>r.url.endsWith('/retry-failed')));
 });
 
@@ -744,7 +890,7 @@ test('panel can move sides and never intercepts keyboard playback outside it', t
 for(const localOnly of [false,true]) test(`direct jobs retain ${localOnly?'local':'library'} mode and never generate TXT files`, async t => {
     const h=setup(t);h.shadow.querySelector('[data-toggle]').click();await h.settle();
     h.w.BEATPORTDL_CONFIG.setLocalOnly(localOnly);
-    assert.equal(h.shadow.querySelector('[data-mode]').value,localOnly?'local':'library');
+    assert.equal(h.shadow.querySelector('[data-route][aria-pressed="true"]').dataset.route,localOnly?'local':'library');
     const icon=h.w.document.querySelector('article button');icon.click();icon.click();
     // A destination change while the helper responds only affects later jobs.
     h.w.BEATPORTDL_CONFIG.setLocalOnly(!localOnly);await h.settle();
@@ -887,7 +1033,8 @@ test('Venus status button is disabled when connected and connects when disconnec
     h.shadow.querySelector('[data-toggle]').click();await h.settle();
     assert.equal(h.shadow.querySelector('[data-venus]').hidden,true);
     const status=h.shadow.querySelector('[data-connect]');
-    assert.equal(status.hidden,false);assert.equal(status.disabled,true);
+    assert.equal(status.hidden,true);assert.equal(status.disabled,true);
+    assert.equal(h.shadow.querySelector('[data-online]').textContent,'Venus connected');
     assert.equal(status.textContent,'Venus Connected');
     assert.doesNotMatch(h.shadow.querySelector('[data-message]').textContent,/Venus connected/);
     const requests=h.requests.length;status.click();await h.settle();assert.equal(h.requests.length,requests);
@@ -1015,7 +1162,6 @@ for (const [name, selector, endpoint, initial, fresh] of [
     ['Clear completed', '[data-clear-completed]', '/history/clear-completed', {completed_history_count:1}, {}],
     ['Clear failed', '[data-clear-failed]', '/history/clear-failed', {failed_history_count:1}, {}],
     ['Connect', '[data-connect]', '/connect', {}, {venus:true}],
-    ['Start / reconnect', '[data-wake]', '/resume', {paused:true}, {active:true}],
     ['Add list', '[data-add]', '/jobs', {}, {active:true}],
     ['Save account', '[data-account-save]', '/account', {}, {}],
     ['Download track', null, '/jobs', {}, {active:true}],
@@ -1195,14 +1341,14 @@ test('remote acknowledgment survives a stale action response and a fresh failure
     assert.deepEqual(clock.delays(), []);
 });
 
-test('startup discovery still renders before polling begins without starting a polling loop', async t => {
+test('discovery of active work follows progress even after reloading a collapsed tab', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true});
     const clock = queueClock(h), button = h.shadow.querySelector('[data-toggle]');
     await respondQueue(h, 0, {active:true, current_count:2, jobs:[{id:'work', title:'Discovered work', state:'downloading'}]});
     assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Discovered work/);
     assert.equal(button.textContent, 'Downloads · 2');
     assert.equal(h.shadow.querySelector('[data-pairing-status]').textContent, 'Connected to local helper');
-    assert.deepEqual(clock.delays(), []);
+    assert.deepEqual(clock.delays(), [1500]);
     assert.equal(h.requests.length, 1);
     button.click(); h.shadow.querySelector('[data-close]').click();
     h.requests[1].onerror(); await h.settle();
