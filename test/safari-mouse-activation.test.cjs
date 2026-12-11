@@ -171,7 +171,7 @@ for (const localOnly of [false, true]) {
         assert.equal(prompts, 1, 'the following click cannot reopen an accepted confirmation');
         assert.equal(submissions.length, 1);
         assert.deepEqual(JSON.parse(submissions[0].data), {
-            urls: [h.icon._tmBeatportMedia.url], mode: localOnly ? 'local' : 'library',
+            urls: [h.icon._tmBeatportMedia.url], mode: localOnly ? 'local' : 'library', force:true,
         });
     });
 }
