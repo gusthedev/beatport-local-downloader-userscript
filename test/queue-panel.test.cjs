@@ -202,6 +202,99 @@ test('history search is paged and ignores late responses when changing views',as
     await h.settle();assert.doesNotMatch(h.q('[data-history-jobs]').textContent,/Late history/);
 });
 
+test('a 61-job Queue pages independently of History and preserves its filters on return', async t => {
+    const jobs = Array.from({length:61}, (_,i) => ({
+        id:String(i), title:'Queued ' + i, state:'queued', mode:i % 2 ? 'local' : 'library'
+    }));
+    const bodies = [];
+    const h = enhanced(t, {current_count:jobs.length, history_count:1}, (path, request) => {
+        if (path !== '/browse') return;
+        const body = JSON.parse(request.data);
+        bodies.push(body);
+        if (body.view === 'history') return {jobs:[{id:'old', title:'Remix', state:'completed', mode:'local'}], more:false};
+        return {jobs:jobs.slice(body.offset, body.offset + 30), more:body.offset + 30 < jobs.length};
+    }, sharedStorage({[LAUNCHD_MODE]:'launchd'}));
+    await h.settle();
+    const clock = queueClock(h);
+    const unfiltered = {view:'queue', offset:0, query:'', mode:'', from:0, until:0, archive:false};
+    assert.deepEqual(bodies.at(-1), unfiltered);
+
+    h.q('[data-view=history]').click(); await h.settle();
+    const search = h.q('[data-search]');
+    search.value = '  Remix  ';
+    h.q('[data-filter]').value = 'local';
+    h.q('[data-from]').value = '2026-11-01';
+    h.q('[data-until]').value = '2026-11-02';
+    h.q('[data-archive]').checked = true;
+    search.dispatchEvent(new h.w.Event('input', {bubbles:true}));
+    await clock.tick(200);
+    const filtered = {view:'history', offset:0, query:'Remix', mode:'local', archive:true,
+        from:new Date(2026,10,1).getTime()/1000, until:new Date(2026,10,3).getTime()/1000};
+    assert.deepEqual(bodies.at(-1), filtered);
+
+    h.q('[data-view=queue]').click(); await h.settle();
+    assert.deepEqual(bodies.at(-1), unfiltered);
+    for (const offset of [30, 60]) {
+        h.q('[data-next]').click(); await h.settle();
+        assert.deepEqual(bodies.at(-1), {...unfiltered, offset});
+    }
+    assert.equal(h.q('[data-jobs] strong').textContent, 'Queued 60');
+    assert.equal(h.q('[data-next]').disabled, true);
+    h.q('[data-previous]').click(); await h.settle();
+    assert.deepEqual(bodies.at(-1), {...unfiltered, offset:30});
+
+    h.q('[data-view=history]').click(); await h.settle();
+    assert.deepEqual(bodies.at(-1), filtered);
+    assert.equal(search.value, '  Remix  ');
+    assert.equal(h.w.BEATPORTDL_CONFIG.localOnly, false);
+    assert(h.requests.every(r => new URL(r.url).port === '17854'));
+    assert.equal(h.downloads.length, 0);
+});
+
+test('a Queue growing past 60 ignores a pending History search and its late response', async t => {
+    const h = enhanced(t, {current_count:60}, path => path === '/browse' ? {jobs:[], more:false} : null);
+    await h.settle();
+    const clock = queueClock(h);
+    assert(!h.requests.some(r => r.url.endsWith('/browse')));
+    h.q('[data-view=history]').click(); await h.settle();
+    const pending = [];
+    const respond = h.w.GM_xmlhttpRequest;
+    h.w.GM_xmlhttpRequest = r => r.url.endsWith('/browse') ? pending.push(r) : respond(r);
+    const search = h.q('[data-search]');
+    search.value = 'Old track';
+    search.dispatchEvent(new h.w.Event('input', {bubbles:true}));
+    await clock.tick(200);
+    h.q('[data-view=queue]').click(); await h.settle();
+    assert.equal(pending.length, 1, '60 current jobs still use the summary');
+    h.data.current_count = 61;
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange')); await h.settle();
+    assert.equal(pending.length, 2);
+    const [history, queue] = pending;
+    assert.equal(JSON.parse(history.data).query, 'Old track');
+    assert.equal(JSON.parse(queue.data).query, '');
+    queue.onload({status:200, responseText:JSON.stringify({jobs:[{id:'new', title:'Current', state:'queued'}], more:true})});
+    await h.settle();
+    history.onload({status:200, responseText:JSON.stringify({jobs:[{id:'old', title:'Old track', state:'completed'}], more:false})});
+    await h.settle();
+    assert.equal(h.q('[data-jobs] strong').textContent, 'Current');
+    assert.equal(h.q('[data-pages]').hidden, false);
+    assert.equal(h.q('[data-next]').disabled, false);
+    assert.doesNotMatch(h.q('[data-history-jobs]').textContent, /Old track/);
+});
+
+test('a legacy helper still shows a large Queue and recent History without browsing', async t => {
+    const h = setup(t);
+    h.setSnapshot({current_count:61, jobs:[
+        {id:'one', title:'Current', state:'queued', mode:'library'},
+        {id:'old', title:'Previous', state:'completed', mode:'local'}
+    ]});
+    h.shadow.querySelector('[data-toggle]').click(); await h.settle();
+    assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Showing 1 of 61 current jobs/);
+    assert.match(h.shadow.querySelector('[data-history-jobs]').textContent, /Previous/);
+    assert.equal(h.shadow.querySelector('[data-filters]').hidden, true);
+    assertQueueReadsOnly(h);
+});
+
 test('groups waiting files and sends only job identifiers for pending actions',async t=>{
     const jobs=['queued','waiting_venus','waiting_venus'].map((state,i)=>({id:String(i).repeat(32),state,title:'Example '+i,mode:'library',can_cancel:i===0}));
     const h=enhanced(t,{jobs,current_count:3,waiting_count:2,paused:true});

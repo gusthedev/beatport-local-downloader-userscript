@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.0
+// @version      2.1.1
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.0';
+    const CORE_VERSION = '2.1.1';
     const TEST_CONFIG = globalThis.__TM_BEATPORTDL_TEST_MODE__;
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
@@ -1392,12 +1392,18 @@
         for (const row of existing.values()) row.remove();
     }
 
-    async function browse(snapshot) {
+    function historyFilters() {
         const date = input => input.value ? new Date(input.value + 'T00:00:00') : null;
         const from = date(field('from')), until = date(field('until'));
         if (until) until.setDate(until.getDate()+1);
-        const data = {view, offset:browsePage * 30, query:field('search').value.trim(), mode:field('filter').value,
+        return {query:field('search').value.trim(), mode:field('filter').value,
             from:from?.getTime()/1000 || 0, until:until?.getTime()/1000 || 0, archive:field('archive').checked};
+    }
+
+    async function browse(snapshot) {
+        // Keep the helper's request shape without reading hidden History controls in Queue.
+        const filters = view === 'history' ? historyFilters() : {query:'', mode:'', from:0, until:0, archive:false};
+        const data = {view, offset:browsePage * 30, ...filters};
         const key = JSON.stringify([data, snapshot.history_count, snapshot.current_count, snapshot.download_revision,
             view === 'queue' ? snapshot.jobs : snapshot.issues?.map(j=>[j.id,j.updated])]);
         if (key === browseKey) return;
