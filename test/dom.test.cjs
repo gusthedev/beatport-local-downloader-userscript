@@ -103,6 +103,31 @@ test('download labels follow changed link text, hrefs, and page titles during na
  assertDownloadLabels(h.w.document.querySelector('h1 + button'), 'full release', 'New page release');
 });
 
+test('a recycled row keeps one action for the final track across promise and text mutations', async t => {
+ const h = setup(t);
+ await h.settle();
+ const row = h.w.document.querySelector('article');
+ const [link, alias] = row.querySelectorAll('a');
+ const title = h.w.document.createDocumentFragment();
+ title.append('Updated ', 'title');
+ const update = Promise.resolve().then(() => {
+  link.replaceChildren(title);
+  link.normalize();
+  alias.href = link.href;
+ });
+ link.href = '/track/updated/456';
+ await update;
+ await h.settle();
+ const buttons = row.querySelectorAll('button');
+ assert.equal(buttons.length, 1);
+ assert.equal(buttons[0].dataset.tmBeatportMediaKey, 'track:456');
+ assertDownloadLabels(buttons[0], 'track', 'Updated title');
+ let copied;
+ h.w.GM_setClipboard = value => { copied = value; };
+ buttons[0].dispatchEvent(new h.w.MouseEvent('click', {bubbles:true, shiftKey:true}));
+ assert.equal(copied, 'https://www.beatport.com/track/updated/456');
+});
+
 test('row batching places one action and releases listeners for removed media',async t=>{
  const h=setup(t);await h.settle();
  assert.equal(h.w.document.querySelectorAll('article button').length,1);

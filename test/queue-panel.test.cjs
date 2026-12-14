@@ -1,4 +1,5 @@
 const { JSDOM } = require('jsdom');
+const { once } = require('node:events');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -295,13 +296,23 @@ test('a legacy helper still shows a large Queue and recent History without brows
     assertQueueReadsOnly(h);
 });
 
+// Changing .open and dispatching an event by hand bypasses summary activation
+// and can leave a second toggle queued after the assertion.
+async function clickSummary(details) {
+    const wasOpen = details.open;
+    const toggled = once(details, 'toggle', {signal: AbortSignal.timeout(2000)});
+    details.querySelector('summary').click();
+    await toggled;
+    assert.equal(details.open, !wasOpen);
+}
+
 test('groups waiting files and sends only job identifiers for pending actions',async t=>{
     const jobs=['queued','waiting_venus','waiting_venus'].map((state,i)=>({id:String(i).repeat(32),state,title:'Example '+i,mode:'library',can_cancel:i===0}));
     const h=enhanced(t,{jobs,current_count:3,waiting_count:2,paused:true});
     await h.settle();
     assert.equal(h.q('[data-jobs]').children.length,1);
     assert.match(h.q('[data-waiting-title]').textContent,/2 waiting/);
-    h.q('[data-waiting]').open=true;h.q('[data-waiting]').dispatchEvent(new h.w.Event('toggle'));
+    await clickSummary(h.q('[data-waiting]'));
     assert.equal(h.q('[data-waiting-list]').children.length,2);
     h.q('[data-jobs] button').click();await h.settle();
     h.w.confirm=()=>true;h.q('[data-jobs] button:last-child').click();await h.settle();
@@ -616,6 +627,21 @@ test('account settings send credentials only to the authenticated local helper a
     assert(!h.requests.some(r=>r.url.endsWith('/retry-failed')||r.url.endsWith('/resume')));
 });
 
+test('closing the account disclosure clears unsaved fields without sending them', async t => {
+    const h = enhanced(t);
+    await h.settle();
+    h.q('[data-view=settings]').click();
+    const details = h.q('[data-account]');
+    await clickSummary(details);
+    const user = h.q('[data-account-username]'), pass = h.q('[data-account-password]');
+    user.value = 'fixture';
+    pass.value = 'unsaved';
+    await clickSummary(details);
+    assert.equal(user.value, '');
+    assert.equal(pass.value, '');
+    assert(!h.requests.some(r => r.url.endsWith('/account')));
+});
+
 function accountKey(h, target, key) {
     target.focus();
     const event = new h.w.KeyboardEvent('keydown', {key, bubbles:true, composed:true, cancelable:true});
@@ -741,7 +767,8 @@ test('new failures turn the collapsed button red until History is reviewed', asy
     button.click();await h.settle();h.shadow.querySelector('[data-close]').click();
     assert.equal(button.classList.contains('needs-attention'),true);assert.match(button.textContent,/1 to check/);
     button.click();await h.settle();
-    const history=h.shadow.querySelector('[data-history]');history.open=true;history.dispatchEvent(new h.w.Event('toggle'));
+    const history=h.shadow.querySelector('[data-history]');
+    await clickSummary(history);
     h.shadow.querySelector('[data-close]').click();
     assert.equal(button.classList.contains('needs-attention'),false);
     // A genuinely new failure on the same job must notify again after retry.
