@@ -77,7 +77,7 @@ Current versions on `main`:
 
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
-| Loader (`beatport-local-loader.user.js`) | **1.6.3** | Installed and updated by Tampermonkey. |
+| Loader (`beatport-local-loader.user.js`) | **1.6.4** | Installed and updated by Tampermonkey. |
 | Shared core (`beatport-local-hazel.user.js`) | **2.1.1** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
@@ -86,12 +86,14 @@ Disable or remove older copies of **Beatport Local FLAC Download (Hazel)** after
 
 ## Updates
 
-If you have an older loader, update it to **1.6.3** through your private paired installer, then reload Beatport. Generic public installations require a separately installed and paired helper. The loader and shared core have separate version numbers and update paths:
+For rollback protection across consecutive downloads, update **Beatport Local Download Loader** to **1.6.4** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or a settings reset. This preserves stored pairing, routing and wake preferences. A private installer may append a build number to the loader version. Generic public installations require a separately installed and paired helper.
 
-- **Shared core:** Loader 1.6.3 retains the GitHub Contents API update fix from 1.5.2. It fetches `beatport-local-hazel.user.js` from `main` through `api.github.com`, using the raw-source response format. This avoids stale branch revisions from the raw edge. Its permissions cover `api.github.com` and the paired local helper at `127.0.0.1`.
+- **Shared core:** The loader fetches `beatport-local-hazel.user.js` from `main` through `api.github.com`, using the raw-source response format. This avoids stale branch revisions from the raw edge. Its permissions cover `api.github.com` and the paired local helper at `127.0.0.1`.
 - **Loader itself:** Tampermonkey's `@updateURL` and `@downloadURL` remain unchanged and point to `beatport-local-loader.user.js` on `raw.githubusercontent.com`. A shared-core update does not update the installed loader or its permissions.
 
-On first use, the loader downloads, validates, and starts the shared core. After that it starts the cached last-known-good core immediately at `document-start` and keeps working from cache if GitHub is unavailable. With an active core, automatic update checks on page load run at most hourly using conditional requests. A newer core is cached for the next Beatport page load.
+On first use, the loader downloads, validates, and starts the shared core. After that it tries the cached core at `document-start`. With an active core, automatic update checks on page load run at most hourly using conditional requests. A newer core is cached for the next Beatport page load.
+
+Downloading a core does not qualify it for rollback. If A is running and B and C download before B starts, C is tried next and A remains the fallback, even if another tab requested C. If B starts successfully in any tab before C is saved, B becomes the fallback instead. A startup failure restores the fallback without a network request. A late response cannot undo a rollback or overwrite a newer check.
 
 To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active, cached, and rollback versions; the current core is **2.1.1**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
 
