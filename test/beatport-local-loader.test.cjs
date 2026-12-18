@@ -21,6 +21,8 @@ const STORAGE = {
     lastAttempt: 'beatportLoader.sharedCore.lastAttempt.v1',
     rejected: 'beatportLoader.sharedCore.rejectedSignature.v1',
     localOnly: 'beatportLoader.localOnly.v1',
+    token: 'beatportLoader.helperToken.v1',
+    pairingBuild: 'beatportLoader.pairingBuild.v1',
 };
 
 function core(version, body = '') {
@@ -36,8 +38,13 @@ ${body}
 globalThis[Symbol.for('tm.beatportdl.local.instance')] = { version: '${version}' };`;
 }
 
+function installerSource(seed) {
+    return loaderSource.replace("const INITIAL_HELPER_TOKEN = '';", () =>
+        `const INITIAL_HELPER_TOKEN = ${JSON.stringify(seed)};`);
+}
+
 function runLoader({ storageValues = {}, storage = new Map(Object.entries(storageValues)),
-    response = null, requestFailure = '', seed = '' } = {}) {
+    response = null, requestFailure = '', seed = '', version } = {}) {
     const requests = [];
     const menus = new Map();
     const alerts = [];
@@ -70,7 +77,8 @@ function runLoader({ storageValues = {}, storage = new Map(Object.entries(storag
         },
     };
     context.globalThis = context;
-    vm.runInNewContext(seed ? loaderSource.replace("const INITIAL_HELPER_TOKEN = '';", `const INITIAL_HELPER_TOKEN = '${seed}';`) : loaderSource,
+    if (version) context.GM_info = {script:{version}};
+    vm.runInNewContext(seed ? installerSource(seed) : loaderSource,
         context, { filename: 'beatport-local-loader.user.js' });
     return { alerts, context, menus, requests, storage, syntaxChecks: () => syntaxChecks };
 }
@@ -89,6 +97,122 @@ test('private installer seeds or repairs pairing while public updates preserve i
     assert.equal(existing.storage.get('beatportLoader.confirmLargeJobs.v1'),false);
     assert.equal(runLoader({storageValues:{[key]:token}}).storage.get(key),token);
     assert.equal(runLoader().storage.has(key),false);
+});
+
+test('a private build seeds once; a repair survives reloads, older installs and public updates', () => {
+    const seed = 'a'.repeat(64), repair = 'b'.repeat(64);
+    const storage = new Map([
+        [STORAGE.localOnly, true], ['beatportLoader.confirmLargeJobs.v1', false],
+        ['beatportLoader.wakeTransport.v1', 'launchd'], [STORAGE.lastAttempt, Date.now()],
+    ]);
+    const options = {storage, seed, version:'1.6.5.101'};
+    const first = runLoader(options);
+    const config = first.context.BEATPORTDL_CONFIG;
+    assert.equal(config.getHelperToken(), seed);
+    config.setHelperToken(repair);
+    const saved = new Map(storage);
+    for (const next of [options, {...options, version:'1.6.5.100'}, {storage}, options]) {
+        const page = runLoader(next);
+        assert.equal(page.context.BEATPORTDL_CONFIG.getHelperToken(), repair);
+        assert.deepEqual(storage, saved);
+        assert.equal(page.requests.length, 0);
+    }
+    assert.equal(storage.get(STORAGE.pairingBuild), 101);
+    assert(!JSON.stringify([...storage]).includes(seed), 'no copy of the stale seed');
+    assert.equal(config.localOnly, true);
+    assert.equal(config.confirmLargeJobs, false);
+    assert.equal(storage.get('beatportLoader.wakeTransport.v1'), 'launchd');
+});
+
+test('a newer private pairing build can deliberately rotate once, even after a public update', () => {
+    const seed = 'a'.repeat(64), next = 'c'.repeat(64), repair = 'b'.repeat(64);
+    const storage = new Map([[STORAGE.lastAttempt, Date.now()]]);
+    const first = runLoader({storage, seed, version:'1.6.5.99'});
+    first.context.BEATPORTDL_CONFIG.setHelperToken(repair);
+    runLoader({storage, version:'1.6.6'});
+    const rotated = {storage, seed:next, version:'1.6.6.100'};
+    const current = runLoader(rotated);
+    assert.equal(first.context.BEATPORTDL_CONFIG.getHelperToken(), next);
+    current.context.BEATPORTDL_CONFIG.setHelperToken(repair);
+    runLoader(rotated);
+    assert.equal(storage.get(STORAGE.token), repair);
+    runLoader({...rotated, version:'1.6.6.101'});
+    assert.equal(storage.get(STORAGE.token), next, 'explicit re-pair with the same helper');
+    runLoader({storage, seed, version:'1.6.5.99'});
+    assert.equal(storage.get(STORAGE.token), next);
+});
+
+test('migration preserves an untracked valid repair and records a baseline for later rotation', () => {
+    const seed = 'a'.repeat(64), repair = 'b'.repeat(64);
+    const storage = new Map([[STORAGE.token,repair],[STORAGE.lastAttempt,Date.now()]]);
+    for (const version of [undefined,'1.6.5','1.6.5.invalid','1.6.5.9007199254740992','1.6.5.101']) {
+        runLoader({storage,seed,version});
+        assert.equal(storage.get(STORAGE.token), repair);
+    }
+    assert.equal(storage.get(STORAGE.pairingBuild), 101);
+    runLoader({storage,seed,version:'1.6.5.102'});
+    assert.equal(storage.get(STORAGE.token), seed);
+});
+
+test('public or malformed seeds never change pairing, its build marker or rollback data', () => {
+    const storage = new Map([
+        [STORAGE.token,'b'.repeat(64)], [STORAGE.pairingBuild,101],
+        [STORAGE.source,core('2.1.1')], [STORAGE.fallback,core('2.1.0')],
+        [STORAGE.etag,'"fixture"'], [STORAGE.rejected,'unrelated'], [STORAGE.lastAttempt,Date.now()],
+    ]);
+    runLoader({storage});
+    const saved = new Map(storage);
+    for (const seed of ['', 'invalid', 'g'.repeat(64), 'a'.repeat(63)]) {
+        runLoader({storage,seed,version:'1.6.5.102'});
+        assert.deepEqual(storage, saved);
+    }
+    assert.match(loaderSource, /const INITIAL_HELPER_TOKEN = '';/);
+});
+
+test('the real panel saves a repair across private and public reloads without activating the helper', async t => {
+    const { JSDOM } = require('jsdom');
+    const seed = 'a'.repeat(64), repair = 'b'.repeat(64);
+    const storage = new Map([
+        [STORAGE.source, realCoreSource], [STORAGE.lastAttempt, Date.now()],
+        ['beatportLoader.wakeTransport.v1', 'launchd'],
+    ]);
+    async function open(source, version, expected) {
+        const {window:w} = new JSDOM('<main></main>', {
+            url:'https://www.beatport.com/', runScripts:'outside-only', pretendToBeVisual:true,
+        });
+        t.after(() => w.close());
+        let panel;
+        const attach = w.Element.prototype.attachShadow;
+        w.Element.prototype.attachShadow = function (options) { return panel = attach.call(this, options); };
+        w.GM_info = {script:{version}};
+        w.GM_getValue = (key, fallback) => storage.has(key) ? storage.get(key) : fallback;
+        w.GM_setValue = (key, value) => storage.set(key, value);
+        w.GM_deleteValue = key => storage.delete(key);
+        w.GM_listValues = () => [...storage.keys()];
+        w.GM_registerMenuCommand = () => {};
+        const requests = [];
+        w.GM_xmlhttpRequest = request => {
+            requests.push(request);
+            request.onload({status:403, responseText:'{"code":"pairing_required"}'});
+        };
+        w.eval(source);
+        await Promise.resolve();
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].method, 'GET');
+        assert.equal(requests[0].url, 'http://127.0.0.1:17854/jobs');
+        assert.equal(requests[0].headers.Authorization, 'Bearer ' + expected);
+        return {panel, requests};
+    }
+    const privateLoader = installerSource(seed);
+    const {panel, requests} = await open(privateLoader, '1.6.5.101', seed);
+    const field = panel.querySelector('[data-token]');
+    field.value = '  ' + repair + '  ';
+    panel.querySelector('[data-save]').click();
+    assert.equal(field.value, '');
+    assert.equal(storage.get(STORAGE.token), repair);
+    assert.equal(requests.length, 1, 'saving must not wake or contact the helper');
+    await open(privateLoader, '1.6.5.101', repair);
+    await open(loaderSource, '1.6.6', repair);
 });
 
 test('cold first install fetches current-branch raw source, caches, and starts the core once', () => {
