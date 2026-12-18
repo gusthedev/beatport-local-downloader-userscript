@@ -4,7 +4,7 @@ This repository contains the public browser side of a local Beatport download qu
 
 ## On-demand macOS activation
 
-Core **2.1.1** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
+Core **2.1.2** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
 
 Only explicit actions use the activation socket at `127.0.0.1:17855`. Page-load discovery, queue polling and confirmed-download synchronization always use `127.0.0.1:17854`, which is available only while the helper runs. Opening Beatport, opening the queue panel, returning to a tab, or background retries cannot start the helper. The helper still exits after three idle minutes; status reads never extend that deadline. No helper process runs at login or remains alive between uses.
 
@@ -33,7 +33,7 @@ Track, artist, and label actions stay beside metadata, outside artwork, waveform
 
 Core 2.0.18 excludes decorative scrolling-text copies from download actions and accessible names. Where download buttons sit inside a marquee, names truncate to fit while buttons stay stationary and visible; full names remain in the download-button tooltips. Artwork, waveform, player controls, and marquees without download actions are unchanged.
 
-Core **2.0.19** retires the old per-download TXT path, bottom destination toggle, and obsolete `Player-style`, `TrackRow`, `TableRow`, and `ListItem` class fallbacks. The current shared rows were checked on track, release, artist, label, chart, and public-playlist pages. Stable player landmarks and normal semantic list/row elements remain supported. Older/incomplete loaders fail with an explicit update instruction before controls are added. Safari 27 buffering, cached-core rollback, saved checkmarks, Hazel wake/pairing files, and the local queue's manual TXT/retry intake are unchanged.
+Core **2.1.2** batches DOM changes into one scan per animation frame. Test hooks are available only in test mode. Older or incomplete loaders receive an update instruction before controls are added.
 
 Core **2.0.20** handles Safari 27 mouse presses that deliver pointer-down/up without a click. Download controls activate once on a matching primary mouse release and consume any following native click, including after a repeat-download confirmation is cancelled. Dragged, cancelled, detached, disabled, or recycled controls do not activate. Shift-click copying, confirmation prompts, keyboard activation, player isolation, and Chrome's normal click handling remain intact. No loader reinstall or pairing change is needed.
 
@@ -49,7 +49,7 @@ Core 2.0.12 adds **Beatport account** in the download panel. Enter the downloade
 
 When mounted, Venus appears as a status instead of a disabled button. Connection actions stay hidden in local mode unless there are pending transfers. The UI only requests a connection; private network identity checks and credentials stay in the helper.
 
-The helper is installed separately; this public loader contains no pairing secret. Click **Pair this browser** when setup is needed: a temporary Hazel trigger asks the installed helper to open its private installer in your normal Safari or Chrome session (other browsers use the system default). Approve **Update** in Tampermonkey and reload Beatport. If it says **Reinstall** or warns about resetting settings, cancel. The helper gives each private pairing copy a newer fourth version component so it updates the existing script while preserving preferences; future public patch versions still sort higher. No secret needs to be copied, and later public updates preserve pairing. The button requires the current private helper; the local Install Beatport Loader.command remains a fallback. Advanced connection settings contains manual repair, but is not required when the panel says connected.
+The helper is installed separately; this public loader contains no pairing secret. Click **Pair this browser** when setup is needed: the configured activation method (launchd or a Hazel wake file) asks the installed helper to open its private installer in your normal Safari or Chrome session (other browsers use the system default). Approve **Update** in Tampermonkey and reload Beatport. If it says **Reinstall** or warns about resetting settings, cancel. The helper gives each private pairing copy a newer fourth version component so it updates the existing script while preserving preferences; future public patch versions still sort higher. No secret needs to be copied, and later public updates preserve pairing. The button requires the current private helper; the local Install Beatport Loader.command remains a fallback. Advanced connection settings contains manual repair, but is not required when the panel says connected.
 
 Requests use Tampermonkey's localhost grant and authenticated loopback requests. Status reads never launch or keep the helper alive. No always-running helper is required; the local helper exits after its idle grace period. Only legacy Hazel installations require browser downloads to save to the Hazel-watched Downloads folder.
 
@@ -77,8 +77,8 @@ Current versions on `main`:
 
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
-| Loader (`beatport-local-loader.user.js`) | **1.6.5** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.1.1** | Downloaded, validated, and cached by the loader. |
+| Loader (`beatport-local-loader.user.js`) | **1.6.6** | Installed and updated by Tampermonkey. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.1.2** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -86,9 +86,9 @@ Disable or remove older copies of **Beatport Local FLAC Download (Hazel)** after
 
 ## Updates
 
-For persistent pairing repairs and rollback protection, update **Beatport Local Download Loader** to **1.6.5** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or a settings reset. This preserves stored pairing, routing and wake preferences. Generic public installations require a separately installed and paired helper.
+Update **Beatport Local Download Loader** to **1.6.6** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or settings reset. This preserves pairing, routing and wake preferences. Updating the core alone does not change how the loader caches it.
 
-**Pairing in 1.6.5:** A public update never sets or clears the pairing code. A private installer can fill a missing or malformed code. The first numbered private installer preserves a valid existing code and records its build number (the fourth version component). Only a newer private build can automatically replace a valid code. Reloading, reopening a tab or receiving an older build won't undo **Save pairing**. The marker stores just the build number, not another copy of the code.
+**Pairing:** A public update never sets or clears the pairing code. A private installer can fill a missing or malformed code. The first numbered private installer preserves a valid existing code and records its build number (the fourth version component). Only a newer private build can automatically replace a valid code. Reloading, reopening a tab or receiving an older build won't undo **Save pairing**. The marker stores just the build number, not another copy of the code.
 
 If a valid-looking but rejected code survives migration, request **Pair this browser again** for a newer private build, or use **More → Advanced connection settings → Save pairing**. An installer without a usable build number cannot rotate a valid code. Updating the shared core alone does not change the loader or the separately maintained private installer.
 
@@ -97,9 +97,9 @@ If a valid-looking but rejected code survives migration, request **Pair this bro
 
 On first use, the loader downloads, validates, and starts the shared core. After that it tries the cached core at `document-start`. With an active core, automatic update checks on page load run at most hourly using conditional requests. A newer core is cached for the next Beatport page load.
 
-Downloading a core does not qualify it for rollback. If A is running and B and C download before B starts, C is tried next and A remains the fallback, even if another tab requested C. If B starts successfully in any tab before C is saved, B becomes the fallback instead. A startup failure restores the fallback without a network request. A late response cannot undo a rollback or overwrite a newer check.
+Loader **1.6.6** keeps one core for offline startup. It removes the previous spare copy and its startup marker. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active, cached, and rollback versions; the current core is **2.1.1**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.2**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
 
 Core 2.0.13 restores native Enter/Space expand-and-collapse behavior for the **Beatport account** summary without submitting credentials. Enter in either credential field still saves; the Save button retains native keyboard activation. Active-job restrictions and credential clearing remain in place.
 
@@ -109,13 +109,6 @@ The current loader grants access to Beatport's page player through `unsafeWindow
 
 Remove the temporary standalone **Beatport Safari Playback Fix** if previously installed, then reload Beatport. When the core starts after playback has already begun, the corrected buffering preference takes effect on the next track load.
 
-### Historical upgrade notes
-
-These notes describe when features were introduced, not the versions to install today. Use the current versions listed above.
-
-- **Loader 1.5.0:** Added support for cross-tab indicators and the visible mode switch. Older loaders continued to support download buttons with their existing routing settings. Storage listeners are released when their media controls leave the page.
-- **Loader 1.5.1 / core 1.9.1:** Introduced the Safari 27 playback fix and the loader's `unsafeWindow` grant. Both remain included in the current versions.
-
 ## Privacy
 
 The repository contains no Beatport username, password, pairing tokens, personal filesystem paths, private network addresses, or BeatportDL configuration. The public code knows only a fixed loopback helper address. Credentials, destinations, network connection rules, queue history, and download processing remain local. Do not publish a locally paired loader.
@@ -124,7 +117,7 @@ The repository contains no Beatport username, password, pairing tokens, personal
 
 Development requires Node.js `>=26.13.1`. Use the version pinned in `.node-version` to match CI.
 
-Run `npm ci` followed by `npm test`. The tests (including jsdom browser fixtures) cover accepted and rejected Beatport URLs, canonicalization, current page rows/player landmarks, cross-browser DOM wrappers, mutation batching, single-page navigation, singleton and rollback behavior, manual cache bypass, loader requirements, direct queue submissions, Hazel wake/pairing files, copy/confirmation behavior, duplicate prevention, and temporary URL cleanup.
+Run `npm ci` followed by `npm test`. The tests (including jsdom browser fixtures) cover accepted and rejected Beatport URLs, canonicalization, current page rows/player landmarks, cross-browser DOM wrappers, mutation batching, single-page navigation, singleton startup, single-core caching and failed-update recovery, manual cache bypass, loader requirements, direct queue submissions, Hazel wake/pairing files, copy/confirmation behavior, duplicate prevention, and temporary URL cleanup.
 
 Changes to `beatport-local-hazel.user.js` must change its semantic `@version` relative to the PR base or the previous main revision. Keep `CORE_VERSION` equal to `@version`; CI enforces this consistency even when the core is unchanged. CI compares the tested PR merge result with its exact base, or the main push tip with the push's previous revision, fetching only that base at depth one. Dependency-only (including Dependabot), workflow-only, documentation-only, and loader-only changes do not require a core bump. Only bump a loader version when that loader changes.
 

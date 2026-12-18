@@ -104,63 +104,20 @@ function classList() {
     };
 }
 
-function createContext({ confirmResult = true, localOnly = false } = {}) {
+function createContext({ confirmResult = true } = {}) {
     const copied = [];
-    const timers = new Map();
-    let nextTimer = 1;
-
-    class TestElement {
-        constructor(tagName = 'DIV') {
-            this.nodeType = 1;
-            this.tagName = tagName;
-        }
-        querySelectorAll() { return []; }
-    }
-    class TestAnchor extends TestElement {
-        constructor() { super('A'); }
-    }
-    const documentElement = {
-        appendChild(element) {
-            element.isConnected = true;
-        },
-    };
-    const document = {
-        documentElement,
-        getElementById() { return null; },
-        createElement(tagName) {
-            return {
-                attributes: {},
-                classList: classList(),
-                click() { this.clicked = true; },
-                download: '',
-                href: '',
-                hidden: false,
-                id: '',
-                remove() { this.removed = true; },
-                setAttribute(name, value) { this.attributes[name] = value; },
-                style: {},
-                tagName: tagName.toUpperCase(),
-            };
-        },
-    };
     const context = {
-        Element: TestElement,
-        HTMLAnchorElement: TestAnchor,
         URL,
-        BEATPORTDL_CONFIG: { localOnly },
         __TM_BEATPORTDL_TEST_MODE__: { skipStart: true },
-        cancelAnimationFrame: () => {},
-        clearTimeout(id) { timers.delete(id); },
-        document,
+        document: {
+            documentElement: { appendChild() {} },
+            createElement: () => ({ classList: classList(), setAttribute() {} }),
+        },
         location: { href: 'https://www.beatport.com/' },
-        requestAnimationFrame: () => 1,
         GM_setClipboard(value) { copied.push(value); },
         confirm: () => confirmResult,
-        setTimeout(callback) {
-            const id = nextTimer++;
-            timers.set(id, callback);
-            return id;
-        },
+        clearTimeout() {},
+        setTimeout: () => 1,
     };
     context.window = context;
     vm.createContext(context);
@@ -169,7 +126,6 @@ function createContext({ confirmResult = true, localOnly = false } = {}) {
         context,
         copied,
         hooks: context.__TM_BEATPORTDL_TEST_HOOKS__,
-        timers,
     };
 }
 
@@ -223,14 +179,14 @@ test('batches nested roots into one animation-frame flush', () => {
     const flushes = [];
     const parent = { isConnected: true, contains: (node) => node === child };
     const child = { isConnected: true, contains: () => false };
-    const batcher = hooks.createFrameBatcher((roots) => flushes.push(roots), (callback) => {
+    const schedule = hooks.createFrameBatcher((roots) => flushes.push(roots), (callback) => {
         frames.push(callback);
         return 1;
     });
 
-    batcher.schedule(child);
-    batcher.schedule(parent);
-    batcher.schedule(child);
+    schedule(child);
+    schedule(parent);
+    schedule(child);
     assert.equal(frames.length, 1);
     frames[0]();
     assert.equal(flushes.length, 1);
@@ -272,7 +228,7 @@ test('download jobs reject rapid duplicate clicks', () => {
 });
 
 test('stale buttons are replaced so an older click handler cannot keep control', () => {
-    const { hooks } = createContext({ localOnly: true });
+    const { hooks } = createContext();
     let removed = false;
     const staleIcon = {
         classList: classList(),
@@ -314,7 +270,7 @@ test('Shift-click copy and large-catalog confirmation are available', () => {
     assert.equal(icon.disabled, true);
 });
 
-test('large catalog jobs can be cancelled before a Hazel file is created', () => {
+test('a large catalog submission can be cancelled', () => {
     const { hooks } = createContext({ confirmResult: false });
     assert.equal(hooks.confirmLargeJob({
         id: '42',
