@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local Download Loader
 // @namespace    local.beatportdl.hazel.loader
-// @version      1.6.4
+// @version      1.6.5
 // @description  Loads the shared Beatport userscript maintained on GitHub.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -30,9 +30,31 @@
     const CONFIRM_LARGE_JOBS_KEY = 'beatportLoader.confirmLargeJobs.v1';
     const LOCAL_ONLY_KEY = 'beatportLoader.localOnly.v1';
     const HELPER_TOKEN_KEY = 'beatportLoader.helperToken.v1';
+    const PAIRING_BUILD_KEY = 'beatportLoader.pairingBuild.v1';
     // A locally paired installer may seed this value once. Public copies never contain a token.
     const INITIAL_HELPER_TOKEN = '';
-    if (INITIAL_HELPER_TOKEN && GM_getValue(HELPER_TOKEN_KEY, '') !== INITIAL_HELPER_TOKEN) GM_setValue(HELPER_TOKEN_KEY, INITIAL_HELPER_TOKEN);
+    function applyInstallerPairing() {
+        const valid = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+        if (!valid(INITIAL_HELPER_TOKEN)) return;
+
+        // Only the private installer issues a fourth version component. On migration
+        // an existing valid value may be a manual repair, so first learn the build.
+        const version = typeof GM_info === 'undefined' ? '' : GM_info?.script?.version;
+        const build = Number(/^[0-9]+\.[0-9]+\.[0-9]+\.([0-9]+)$/.exec(version)?.[1]);
+        const previous = GM_getValue(PAIRING_BUILD_KEY, 0);
+        const known = Number.isSafeInteger(previous) && previous > 0;
+        const numbered = Number.isSafeInteger(build) && build > 0;
+        if (known && (!numbered || build < previous)) return;
+
+        const saved = GM_getValue(HELPER_TOKEN_KEY, '');
+        const rotation = known && build > previous;
+        if (!valid(saved) || (rotation && saved !== INITIAL_HELPER_TOKEN)) {
+            GM_setValue(HELPER_TOKEN_KEY, INITIAL_HELPER_TOKEN);
+        }
+        if (numbered && (!known || rotation)) GM_setValue(PAIRING_BUILD_KEY, build);
+    }
+    applyInstallerPairing();
+
     const modeListeners = new Set();
     function announceMode() { modeListeners.forEach(callback => callback()); }
     if (typeof GM_addValueChangeListener === 'function') {

@@ -77,7 +77,7 @@ Current versions on `main`:
 
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
-| Loader (`beatport-local-loader.user.js`) | **1.6.4** | Installed and updated by Tampermonkey. |
+| Loader (`beatport-local-loader.user.js`) | **1.6.5** | Installed and updated by Tampermonkey. |
 | Shared core (`beatport-local-hazel.user.js`) | **2.1.1** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
@@ -86,7 +86,11 @@ Disable or remove older copies of **Beatport Local FLAC Download (Hazel)** after
 
 ## Updates
 
-For rollback protection across consecutive downloads, update **Beatport Local Download Loader** to **1.6.4** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or a settings reset. This preserves stored pairing, routing and wake preferences. A private installer may append a build number to the loader version. Generic public installations require a separately installed and paired helper.
+For persistent pairing repairs and rollback protection, update **Beatport Local Download Loader** to **1.6.5** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or a settings reset. This preserves stored pairing, routing and wake preferences. Generic public installations require a separately installed and paired helper.
+
+**Pairing in 1.6.5:** A public update never sets or clears the pairing code. A private installer can fill a missing or malformed code. The first numbered private installer preserves a valid existing code and records its build number (the fourth version component). Only a newer private build can automatically replace a valid code. Reloading, reopening a tab or receiving an older build won't undo **Save pairing**. The marker stores just the build number, not another copy of the code.
+
+If a valid-looking but rejected code survives migration, request **Pair this browser again** for a newer private build, or use **More → Advanced connection settings → Save pairing**. An installer without a usable build number cannot rotate a valid code. Updating the shared core alone does not change the loader or the separately maintained private installer.
 
 - **Shared core:** The loader fetches `beatport-local-hazel.user.js` from `main` through `api.github.com`, using the raw-source response format. This avoids stale branch revisions from the raw edge. Its permissions cover `api.github.com` and the paired local helper at `127.0.0.1`.
 - **Loader itself:** Tampermonkey's `@updateURL` and `@downloadURL` remain unchanged and point to `beatport-local-loader.user.js` on `raw.githubusercontent.com`. A shared-core update does not update the installed loader or its permissions.
