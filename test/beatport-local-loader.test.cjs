@@ -16,7 +16,6 @@ const SHARED_SCRIPT_URL = 'https://api.github.com/repos/gusthedev/beatport-local
 
 const STORAGE = {
     source: 'beatportLoader.sharedCore.source.v1',
-    fallback: 'beatportLoader.sharedCore.fallbackSource.v1',
     etag: 'beatportLoader.sharedCore.etag.v1',
     lastAttempt: 'beatportLoader.sharedCore.lastAttempt.v1',
     rejected: 'beatportLoader.sharedCore.rejectedSignature.v1',
@@ -52,17 +51,11 @@ function runLoader({ storageValues = {}, storage = new Map(Object.entries(storag
     const context = {
         Function: function (source) { syntaxChecks++; return new Function(source); },
         Date,
-        Element: class {},
-        HTMLAnchorElement: class {},
         URL,
         __TM_BEATPORTDL_TEST_MODE__: { skipStart: true },
-        cancelAnimationFrame() {},
-        clearTimeout() {},
         console: { error() {}, info() {}, warn() {} },
-        document: {},
         location: { href: 'https://www.beatport.com/' },
         requestAnimationFrame() { return 1; },
-        setTimeout() { return 1; },
         window: { alert: (message) => alerts.push(String(message)) },
         GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) : fallback,
         GM_setValue: (key, value) => storage.set(key, value),
@@ -154,10 +147,10 @@ test('migration preserves an untracked valid repair and records a baseline for l
     assert.equal(storage.get(STORAGE.token), seed);
 });
 
-test('public or malformed seeds never change pairing, its build marker or rollback data', () => {
+test('public or malformed seeds preserve pairing, its build marker and the cache', () => {
     const storage = new Map([
         [STORAGE.token,'b'.repeat(64)], [STORAGE.pairingBuild,101],
-        [STORAGE.source,core('2.1.1')], [STORAGE.fallback,core('2.1.0')],
+        [STORAGE.source,core('2.1.1')],
         [STORAGE.etag,'"fixture"'], [STORAGE.rejected,'unrelated'], [STORAGE.lastAttempt,Date.now()],
     ]);
     runLoader({storage});
@@ -251,17 +244,24 @@ test('cold first install can validate and start the real published-core candidat
     assert.equal(harness.requests.length, 1);
 });
 
-test('fresh cache starts synchronously without a GitHub request', () => {
-    const source = core('1.5.3');
-    const harness = runLoader({
-        storageValues: {
-            [STORAGE.source]: source,
-            [STORAGE.lastAttempt]: Date.now(),
-        },
-    });
-
-    assert.deepEqual(Array.from(harness.context.__beatportCoreRuns), ['1.5.3']);
-    assert.equal(harness.requests.length, 0);
+test('one offline cache starts once and retires the old copy without changing settings', () => {
+    const source = core('2.1.1');
+    const settings = {
+        [STORAGE.source]: source, [STORAGE.etag]: '"current"', [STORAGE.lastAttempt]: Date.now(),
+        [STORAGE.localOnly]: true, [STORAGE.token]: 'b'.repeat(64), [STORAGE.pairingBuild]: 101,
+        'beatportLoader.wakeTransport.v1': 'launchd', 'beatportLoader.confirmLargeJobs.v1': false,
+    };
+    const h = runLoader({storageValues: {
+        ...settings, 'beatportLoader.sharedCore.fallbackSource.v1': core('2.1.0'),
+        'beatportLoader.sharedCore.startedSignature.v1': 'obsolete',
+    }});
+    assert.deepEqual([...h.context.__beatportCoreRuns], ['2.1.1']);
+    assert.equal(h.syntaxChecks(), 1);
+    assert.equal(h.requests.length, 0);
+    assert.deepEqual(Object.fromEntries(h.storage), settings);
+    h.menus.get('Show shared-core status')();
+    assert.match(h.alerts.at(-1), /Active: 2\.1\.1\nCached: 2\.1\.1/);
+    assert.doesNotMatch(h.alerts.at(-1), /Rollback/);
 });
 
 test('a warm update is cached for the next page without double execution', () => {
@@ -282,7 +282,7 @@ test('a warm update is cached for the next page without double execution', () =>
 
     assert.deepEqual(Array.from(harness.context.__beatportCoreRuns), ['1.5.3']);
     assert.equal(harness.storage.get(STORAGE.source), next);
-    assert.equal(harness.storage.get(STORAGE.fallback), current);
+    assert.deepEqual([...harness.storage.values()].filter(v => v === current || v === next), [next]);
     assert.equal(harness.requests[0].headers['If-None-Match'], '"core-153"');
     assert.equal(harness.requests[0].url, SHARED_SCRIPT_URL);
     assert.equal(harness.requests[0].headers.Accept, 'application/vnd.github.raw+json');
@@ -300,23 +300,6 @@ test('network failure leaves the valid cached core active', () => {
 
     assert.deepEqual(Array.from(harness.context.__beatportCoreRuns), ['1.5.3']);
     assert.equal(harness.storage.get(STORAGE.source), current);
-});
-
-test('runtime failure restores and executes the rollback core', () => {
-    const broken = core('1.6.0', "throw new Error('runtime failure');");
-    const fallback = core('1.5.3');
-    const harness = runLoader({
-        storageValues: {
-            [STORAGE.source]: broken,
-            [STORAGE.fallback]: fallback,
-            [STORAGE.lastAttempt]: Date.now(),
-        },
-    });
-
-    assert.deepEqual(Array.from(harness.context.__beatportCoreRuns), ['1.6.0', '1.5.3']);
-    assert.equal(harness.storage.get(STORAGE.source), fallback);
-    assert.equal(harness.storage.has(STORAGE.fallback), false);
-    assert.equal(harness.storage.has(STORAGE.rejected), true);
 });
 
 test('loader update metadata points to the loader, never the shared core', () => {
@@ -390,22 +373,6 @@ test('non-initializing core is rejected instead of being marked active', () => {
     assert.equal(harness.context.__beatportCoreRuns[0], '1.7.0');
 });
 
-
-test('a rejected update remains rejected after another page starts the restored core', () => {
-    const broken = core('9.0.0', "throw new Error('broken');");
-    const good = core('8.0.0');
-    const first = runLoader({ storageValues: {
-        [STORAGE.source]: broken, [STORAGE.fallback]: good, [STORAGE.lastAttempt]: Date.now()
-    }});
-    const rejected = first.storage.get(STORAGE.rejected);
-    assert.ok(rejected);
-    const second = runLoader({ storageValues: { ...Object.fromEntries(first.storage), [STORAGE.lastAttempt]: 0 },
-        response: { status: 200, responseText: broken, responseHeaders: '' }
-    });
-    assert.equal(second.storage.get(STORAGE.source), good);
-    assert.equal(second.storage.get(STORAGE.rejected), rejected);
-});
-
 function beginUpdate(page) {
     const count = page.requests.length;
     page.menus.get('Check for shared-core updates now')();
@@ -417,114 +384,30 @@ function manualUpdate(page, source) {
     beginUpdate(page).onload({ status: 200, responseText: source, responseHeaders: 'ETag: "next"\r\n' });
 }
 
-test('consecutive downloads before reload keep the running core for offline rollback', () => {
-    const good = core('1.0.0');
-    const pending = core('1.1.0', "throw new Error('never started');");
-    const broken = core('1.2.0', "throw new Error('broken');");
-    const page = runLoader({
-        storageValues: { [STORAGE.source]: good, [STORAGE.lastAttempt]: 0 },
-        response: { status: 200, responseText: pending }
-    });
-    manualUpdate(page, broken);
-    assert.deepEqual(Array.from(page.context.__beatportCoreRuns), ['1.0.0']);
-    assert.equal(page.storage.get(STORAGE.source), broken);
-    page.menus.get('Show shared-core status')();
-    assert.match(page.alerts.at(-1), /Rollback: 1\.0\.0/);
-
-    const reload = runLoader({ storageValues: Object.fromEntries(page.storage), requestFailure: 'network' });
-    assert.deepEqual(Array.from(reload.context.__beatportCoreRuns), ['1.2.0', '1.0.0']);
-    assert.equal(reload.storage.get(STORAGE.source), good);
-    assert.equal(reload.storage.has(STORAGE.fallback), false);
-    assert.equal(reload.storage.has(STORAGE.etag), false);
-    assert.ok(reload.storage.get(STORAGE.rejected));
-    assert.equal(reload.requests.length, 0);
-});
-
-test('a successfully started update becomes the next rollback even after a repeated download', () => {
-    const second = core('1.1.0');
-    const first = runLoader({ storageValues: { [STORAGE.source]: core('1.0.0'), [STORAGE.lastAttempt]: Date.now() } });
-    manualUpdate(first, second);
-    const page = runLoader({ storageValues: Object.fromEntries(first.storage) });
-    const broken = core('1.2.0', "throw new Error('broken');");
-    manualUpdate(page, broken);
-    manualUpdate(page, broken);
-    assert.deepEqual(Array.from(page.context.__beatportCoreRuns), ['1.1.0']);
-    assert.equal(page.storage.get(STORAGE.fallback), second);
-    const reload = runLoader({ storageValues: Object.fromEntries(page.storage) });
-    assert.deepEqual(Array.from(reload.context.__beatportCoreRuns), ['1.2.0', '1.1.0']);
-    assert.equal(reload.storage.get(STORAGE.source), second);
-});
-
 // Separate page globals, shared Tampermonkey storage and independently delivered responses.
 function openTabs() {
-    const good = core('1.0.0');
-    const settings = {
-        [STORAGE.localOnly]: true,
-        'beatportLoader.helperToken.v1': 'fixture',
-        'beatportLoader.wakeTransport.v1': 'launchd',
-        'beatportLoader.confirmLargeJobs.v1': false,
-    };
-    const storage = new Map(Object.entries({
-        ...settings, [STORAGE.source]: good, [STORAGE.fallback]: core('0.9.0'), [STORAGE.lastAttempt]: Date.now(),
-    }));
-    return {good, storage, settings, a:runLoader({storage}), b:runLoader({storage})};
+    const storage = new Map([[STORAGE.source, core('1.0.0')], [STORAGE.lastAttempt, Date.now()]]);
+    return {storage, a:runLoader({storage}), b:runLoader({storage})};
 }
 
-test('two tabs staging bad updates never promote an unstarted candidate, even with the same version', () => {
-    const {a,b,storage,good,settings} = openTabs();
-    const first = core('1.0.0', "throw new Error('different source');");
-    const last = core('1.2.0', "throw new Error('broken');");
-    manualUpdate(a, first);
-    manualUpdate(b, last);
-    assert.equal(storage.get(STORAGE.fallback), good);
-    assert.equal(storage.get(STORAGE.source), last);
-    const offline = runLoader({storage, requestFailure:'network'});
-    assert.deepEqual([...offline.context.__beatportCoreRuns], ['1.2.0','1.0.0']);
-    assert.equal(offline.requests.length, 0);
-    assert.equal(storage.get(STORAGE.source), good);
-    assert(!storage.has(STORAGE.etag));
-    manualUpdate(a, last);
-    assert.equal(storage.get(STORAGE.source), good, 'an old tab cannot re-save the rejected update');
-    for (const [key,value] of Object.entries(settings)) assert.equal(storage.get(key), value);
-});
-
-test('an older tab uses the successful startup in a newer tab, not its own active or pending source', () => {
+test('a late response cannot replace the newer source or ETag from another tab', () => {
     const {a,b,storage} = openTabs();
-    const confirmed = core('1.1.0');
-    manualUpdate(a, confirmed);
-    const request = beginUpdate(b);
-    const fresh = runLoader({storage});
-    assert.deepEqual([...fresh.context.__beatportCoreRuns], ['1.1.0']);
-    request.onload({status:200, responseText:core('1.2.0')});
-    assert.equal(storage.get(STORAGE.fallback), confirmed);
-    manualUpdate(a, core('1.3.0', "throw new Error('broken');"));
-    assert.equal(storage.get(STORAGE.fallback), confirmed);
-    const reload = runLoader({storage});
-    assert.deepEqual([...reload.context.__beatportCoreRuns], ['1.3.0','1.1.0']);
-    assert.equal(storage.get(STORAGE.source), confirmed);
-    assert.deepEqual([...a.context.__beatportCoreRuns], ['1.0.0']);
-});
-
-test('a late response cannot replace the newer source, ETag or rollback from another tab', () => {
-    const {a,b,storage,good} = openTabs();
     const earlier = beginUpdate(a);
     const latest = core('1.2.0');
     manualUpdate(b, latest);
     earlier.onload({status:200, responseText:core('1.1.0'), responseHeaders:'ETag: "stale"'});
     assert.equal(storage.get(STORAGE.source), latest);
     assert.equal(storage.get(STORAGE.etag), '"next"');
-    assert.equal(storage.get(STORAGE.fallback), good);
 });
 
 test('overlapping checks prefer the newer request even if its response arrives last', () => {
-    const {a,b,storage,good} = openTabs();
+    const {a,b,storage} = openTabs();
     const first = beginUpdate(a);
     const second = beginUpdate(b);
     const pending = core('1.2.0');
     first.onload({status:200, responseText:core('1.1.0')});
     second.onload({status:200, responseText:pending});
     assert.equal(storage.get(STORAGE.source), pending);
-    assert.equal(storage.get(STORAGE.fallback), good);
 });
 
 test('concurrent cold checks start each tab once with the first cached working core', () => {
@@ -537,43 +420,23 @@ test('concurrent cold checks start each tab once with the first cached working c
     secondRequest.onload({status:200, responseText:core('1.1.0')});
     for (const tab of [first, second]) assert.deepEqual([...tab.context.__beatportCoreRuns], ['1.0.0']);
     assert.equal(storage.get(STORAGE.source), source);
-    assert(!storage.has(STORAGE.fallback));
 });
 
-test('a partially initialized singleton cannot suppress offline rollback', () => {
-    const {a,storage,good} = openTabs();
-    manualUpdate(a, core('1.1.0') + "\nthrow new Error('failed after registration');");
-    const reload = runLoader({storage});
-    assert.deepEqual([...reload.context.__beatportCoreRuns], ['1.1.0','1.0.0']);
-    assert.equal(storage.get(STORAGE.source), good);
-    reload.menus.get('Show shared-core status')();
-    assert.match(reload.alerts.at(-1), /Active: 1\.0\.0/);
-});
-
-test('withdrawing a pending release keeps the original rollback, not the untried download', () => {
-    const {a,b,storage,good} = openTabs();
-    const original = storage.get(STORAGE.fallback);
-    manualUpdate(a, core('1.1.0'));
-    manualUpdate(b, good);
-    assert.equal(storage.get(STORAGE.source), good);
-    assert.equal(storage.get(STORAGE.fallback), original);
-});
-
-test('a request pending during rollback cannot put a failed source back into the cache', () => {
-    const {a,b,storage,good} = openTabs();
-    const broken = core('1.1.0', "throw new Error('broken');");
+test('a failed startup clears partial state, rejects stale responses and accepts a fixed core', () => {
+    const {a,b,storage} = openTabs();
+    const broken = core('1.1.0') + "\nthrow new Error('failed after registration');";
     manualUpdate(a, broken);
     const pending = beginUpdate(b);
-    runLoader({storage});
-    pending.onload({status:200, responseText:core('1.2.0'), responseHeaders:'ETag: "stale"'});
-    assert.equal(storage.get(STORAGE.source), good);
-    assert(!storage.has(STORAGE.fallback));
+    const reload = runLoader({storage});
+    assert.deepEqual([...reload.context.__beatportCoreRuns], ['1.1.0']);
+    assert.equal(reload.context[Symbol.for('tm.beatportdl.local.instance')], undefined);
+    pending.onload({status:200, responseText:broken, responseHeaders:'ETag: "stale"'});
+    manualUpdate(a, broken);
+    assert(!storage.has(STORAGE.source));
     assert(!storage.has(STORAGE.etag));
     assert(storage.has(STORAGE.rejected));
-});
-
-test('warm startup validates cached source only once', () => {
-    const h = runLoader({ storageValues: { [STORAGE.source]: core('9.0.0'), [STORAGE.lastAttempt]: Date.now() } });
-    assert.equal(h.syntaxChecks(), 1);
-    assert.equal(h.requests.length, 0);
+    const fixed = core('1.1.1');
+    manualUpdate(reload, fixed);
+    assert.equal(storage.get(STORAGE.source), fixed);
+    assert.deepEqual([...reload.context.__beatportCoreRuns], ['1.1.0','1.1.1']);
 });

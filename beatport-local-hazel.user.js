@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.1
+// @version      2.1.2
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,17 +14,12 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.1';
+    const CORE_VERSION = '2.1.2';
     const TEST_CONFIG = globalThis.__TM_BEATPORTDL_TEST_MODE__;
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
-    const existingInstance = globalThis[INSTANCE_KEY];
-
-    if (existingInstance) {
-        if (TEST_CONFIG) globalThis.__TM_BEATPORTDL_TEST_HOOKS__ = existingInstance.testHooks;
-        return;
-    }
+    if (globalThis[INSTANCE_KEY]) return;
 
     function isSafari27(agent = '') {
         const safariVersion = agent.match(/Version\/(\d+).*Safari\//);
@@ -143,17 +138,12 @@
         recentJobs: new Map(),
         resizeObserver: null,
         statusTimer: 0,
-        started: false,
-        testHooks: null,
         titlePositionFrame: 0,
     };
 
     const requestFrame = typeof requestAnimationFrame === 'function'
         ? requestAnimationFrame.bind(globalThis)
         : (callback) => window.setTimeout(callback, 16);
-    const cancelFrame = typeof cancelAnimationFrame === 'function'
-        ? cancelAnimationFrame.bind(globalThis)
-        : window.clearTimeout.bind(window);
 
     function mediaKey(media) {
         return media ? `${media.type}:${media.id}` : '';
@@ -249,18 +239,9 @@
             flush(nextRoots);
         };
 
-        return {
-            schedule(root) {
-                if (root) roots.add(root);
-                if (!frame) frame = scheduleFrame(run);
-            },
-            flushNow() {
-                if (frame) cancelFrame(frame);
-                run();
-            },
-            pendingCount() {
-                return roots.size;
-            },
+        return (root) => {
+            if (root) roots.add(root);
+            if (!frame) frame = scheduleFrame(run);
         };
     }
 
@@ -635,9 +616,11 @@
     }
 
     function claimJob(media, now = Date.now(), mode = '') {
-        const key = mediaKey(media) && mediaKey(media) + ':' + mode;
+        const id = mediaKey(media);
+        if (!id) return false;
+        const key = id + ':' + mode;
         const lastQueued = instance.recentJobs.get(key);
-        if (!key || (lastQueued !== undefined && now - lastQueued < JOB_DEBOUNCE_MS)) return false;
+        if (lastQueued !== undefined && now - lastQueued < JOB_DEBOUNCE_MS) return false;
         instance.recentJobs.set(key, now);
         for (const [oldKey, queuedAt] of instance.recentJobs) {
             if (now - queuedAt > JOB_DEBOUNCE_MS * 4) instance.recentJobs.delete(oldKey);
@@ -914,7 +897,7 @@
         pruneSubmissionListeners();
     }
 
-    const batcher = createFrameBatcher(flushRoots);
+    const scheduleScan = createFrameBatcher(flushRoots);
 
     function mutationRoot(node) {
         if (node === document) return node;
@@ -936,21 +919,13 @@
 
     function handleMutations(mutations) {
         for (const mutation of mutations) {
-            if (titleMutation(mutation)) titleDirty = true;
-            if (mutation.type === 'attributes') {
-                if (!isOwnedNode(mutation.target)) batcher.schedule(mutationRoot(mutation.target));
-                continue;
-            }
-            if (mutation.type === 'characterData') {
-                if (!isOwnedNode(mutation.target)) batcher.schedule(mutationRoot(mutation.target));
-                continue;
-            }
-
-            // The changed parent covers additions, removals, and eligibility
-            // changes such as artwork inserted into an already-enhanced link.
-            if ([...mutation.addedNodes, ...mutation.removedNodes].some(node => !isOwnedNode(node))) {
-                batcher.schedule(mutationRoot(mutation.target));
-            }
+            if (!titleDirty && titleMutation(mutation)) titleDirty = true;
+            // Text and href changes affect the target; child lists can also
+            // change a link's eligibility (for example, by adding artwork).
+            const changed = mutation.type === 'childList'
+                ? [...mutation.addedNodes, ...mutation.removedNodes].some(node => !isOwnedNode(node))
+                : !isOwnedNode(mutation.target);
+            if (changed) scheduleScan(mutationRoot(mutation.target));
         }
     }
 
@@ -971,7 +946,7 @@
         const onNavigate = () => {
             removePageActions();
             titleDirty = true;
-            batcher.schedule();
+            scheduleScan();
         };
         try {
             wrapHistoryMethod(history, 'pushState', onNavigate);
@@ -1942,14 +1917,12 @@
     }
 
     function start() {
-        if (instance.started) return;
         if (loaderConfig.helperEnabled !== true
             || ['getHelperToken', 'setHelperToken', 'setLocalOnly', 'onModeChange']
                 .some(name => typeof loaderConfig[name] !== 'function')
             || typeof GM_xmlhttpRequest !== 'function') {
             throw new Error('Beatport core requires loader 1.6.3 or newer. Update the loader through your private installer, then reload Beatport.');
         }
-        instance.started = true;
         addIconStyles();
         pruneSubmissionStorage();
         ensureQueuePanel();
@@ -1977,43 +1950,21 @@
         document.fonts?.addEventListener?.('loadingdone', scheduleTitlePosition);
     }
 
-    instance.testHooks = {
-        isSafari27,
-        createSafariMouseActivation,
-        bindMediaAction,
-        installSafariPlaybackFix,
-        downloadTime,
-        syncDownloadedRecords,
-        submissionTime,
-        recordSubmission,
-        pruneSubmissionStorage,
-        titleMutation,
-        claimJob,
-        cleanupObjectUrls,
-        claimCurrentIcon,
-        createFrameBatcher,
-        submitDownloadJob,
-        confirmLargeJob,
-        copyMediaUrl,
-        getBeatportMediaUrl,
-        handleMutations,
-        isAnchorNode,
-        isElementNode,
-        instance,
-        mediaKey,
-        preferredMediaLink,
-        pruneRoots,
-        wrapHistoryMethod,
-    };
-
-    if (TEST_CONFIG) globalThis.__TM_BEATPORTDL_TEST_HOOKS__ = instance.testHooks;
-    if (TEST_CONFIG?.skipStart) {
-        globalThis[INSTANCE_KEY] = instance;
-        return;
+    if (TEST_CONFIG) {
+        globalThis.__TM_BEATPORTDL_TEST_HOOKS__ = {
+            createSafariMouseActivation, bindMediaAction, installSafariPlaybackFix,
+            downloadTime, syncDownloadedRecords, submissionTime, recordSubmission, pruneSubmissionStorage,
+            claimJob, cleanupObjectUrls, claimCurrentIcon, createFrameBatcher, submitDownloadJob,
+            confirmLargeJob, copyMediaUrl, getBeatportMediaUrl, isAnchorNode, isElementNode,
+            instance, preferredMediaLink, wrapHistoryMethod,
+        };
+        if (TEST_CONFIG.skipStart) {
+            globalThis[INSTANCE_KEY] = instance;
+            return;
+        }
     }
     if (document.documentElement) start();
     else document.addEventListener('DOMContentLoaded', start, { once: true });
-    // Publish the singleton only after synchronous startup succeeds. If a newly
-    // cached core throws during startup, the loader can still execute its rollback.
+    // A core that throws during startup must not appear active to the loader.
     globalThis[INSTANCE_KEY] = instance;
 })();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local Download Loader
 // @namespace    local.beatportdl.hazel.loader
-// @version      1.6.5
+// @version      1.6.6
 // @description  Loads the shared Beatport userscript maintained on GitHub.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -87,17 +87,17 @@
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
     const STORAGE = Object.freeze({
         source: 'beatportLoader.sharedCore.source.v1',
-        fallbackSource: 'beatportLoader.sharedCore.fallbackSource.v1',
-        startedSignature: 'beatportLoader.sharedCore.startedSignature.v1',
         etag: 'beatportLoader.sharedCore.etag.v1',
         lastAttempt: 'beatportLoader.sharedCore.lastAttempt.v1',
         rejectedSignature: 'beatportLoader.sharedCore.rejectedSignature.v1',
-        confirmLargeJobs: CONFIRM_LARGE_JOBS_KEY,
-        localOnly: LOCAL_ONLY_KEY,
     });
 
+    // Drop the old second cache without touching pairing or preferences.
+    for (const key of ['beatportLoader.sharedCore.fallbackSource.v1', 'beatportLoader.sharedCore.startedSignature.v1']) {
+        if (GM_getValue(key, null) != null) GM_deleteValue(key);
+    }
+
     let activeSource = '';
-    let startupFallback = '';
     let updateInFlight = false;
 
     function metadataValue(source, key) {
@@ -132,21 +132,17 @@
         return `${source.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
     }
 
-    function readCachedSource(key, label) {
-        const source = GM_getValue(key, '');
-        if (isValidSharedCore(source)) return source;
-        if (source) {
-            GM_deleteValue(key);
-            console.warn(`[Beatport loader] Discarded an invalid cached ${label}.`);
-        }
-        return '';
+    function discardCachedCore() {
+        GM_deleteValue(STORAGE.source);
+        GM_deleteValue(STORAGE.etag);
     }
 
-    function readCachedSources() {
-        const primary = readCachedSource(STORAGE.source, 'shared core');
-        if (!primary) GM_deleteValue(STORAGE.etag);
-        const fallback = readCachedSource(STORAGE.fallbackSource, 'fallback core');
-        return { primary, fallback: fallback === primary ? '' : fallback };
+    function readCachedSource() {
+        const source = GM_getValue(STORAGE.source, '');
+        if (!source || source === activeSource || isValidSharedCore(source)) return source;
+        discardCachedCore();
+        console.warn('[Beatport loader] Discarded an invalid cached core.');
+        return '';
     }
 
     // Callers validate source when reading the cache or receiving an update.
@@ -157,47 +153,24 @@
             eval(`${source}\n//# sourceURL=beatport-local-hazel.user.js`);
             if (!globalThis[INSTANCE_KEY]) throw new Error('The shared core returned without initializing.');
         } catch (error) {
-            // A core can register its instance and then throw. It must not
-            // short-circuit execution of the working fallback.
+            // A failed core may have registered a partial instance before throwing.
             Reflect.deleteProperty(globalThis, INSTANCE_KEY);
             GM_setValue(STORAGE.rejectedSignature, sourceSignature(source));
             console.error(`[Beatport loader] Could not start the ${label}.`, error);
             return false;
         }
         activeSource = source;
-        // Share successful startup with other tabs without persisting a third core.
-        const signature = sourceSignature(source);
-        if (GM_getValue(STORAGE.startedSignature, '') !== signature) {
-            GM_setValue(STORAGE.startedSignature, signature);
-        }
-        // Starting an older working version must not pardon a rejected update.
-        if (GM_getValue(STORAGE.rejectedSignature, '') === signature) {
+        if (GM_getValue(STORAGE.rejectedSignature, '') === sourceSignature(source)) {
             GM_deleteValue(STORAGE.rejectedSignature);
         }
         return true;
     }
 
     function startCachedCore() {
-        const { primary, fallback } = readCachedSources();
-
-        if (primary && executeSharedCore(primary, 'cached shared core')) {
-            startupFallback = fallback;
-            return;
-        }
-
-        if (primary) {
-            GM_deleteValue(STORAGE.source);
-            GM_deleteValue(STORAGE.etag);
-        }
-
-        if (fallback && executeSharedCore(fallback, 'fallback shared core')) {
-            GM_setValue(STORAGE.source, fallback);
-            GM_deleteValue(STORAGE.fallbackSource);
-            GM_deleteValue(STORAGE.etag);
-            console.warn(`[Beatport loader] Restored shared core ${sharedCoreVersion(fallback)} after the newer core failed to start.`);
-        } else if (fallback) {
-            GM_deleteValue(STORAGE.fallbackSource);
-        }
+        const source = readCachedSource();
+        if (!source || executeSharedCore(source, 'cached shared core')) return;
+        // Don't delete a newer version installed by another tab while this one started.
+        if (GM_getValue(STORAGE.source, '') === source) discardCachedCore();
     }
 
     function responseHeader(response, headerName) {
@@ -214,21 +187,7 @@
         window.alert(`[Beatport loader] ${message}`);
     }
 
-    function cacheSharedCore(nextSource, previousSource, response) {
-        // Another tab may have started the cached version since this tab opened.
-        // Never replace a working fallback with a candidate that only downloaded.
-        if (previousSource && nextSource !== previousSource) {
-            const started = GM_getValue(STORAGE.startedSignature, '');
-            if (started === sourceSignature(previousSource)) {
-                GM_setValue(STORAGE.fallbackSource, previousSource);
-            } else if (nextSource === activeSource && GM_getValue(STORAGE.fallbackSource, '') === activeSource) {
-                // The pending release was withdrawn before it ran. Restore the
-                // rollback this page had instead of storing two identical copies.
-                if (startupFallback && sourceSignature(startupFallback) !== GM_getValue(STORAGE.rejectedSignature, '')) {
-                    GM_setValue(STORAGE.fallbackSource, startupFallback);
-                } else GM_deleteValue(STORAGE.fallbackSource);
-            }
-        }
+    function cacheSharedCore(nextSource, response) {
         GM_setValue(STORAGE.source, nextSource);
 
         const nextEtag = responseHeader(response, 'etag');
@@ -236,7 +195,7 @@
         else GM_deleteValue(STORAGE.etag);
     }
 
-    function checkForSharedCoreUpdate({ manual = false, executeIfEmpty = false } = {}) {
+    function checkForSharedCoreUpdate({ manual = false } = {}) {
         if (updateInFlight) {
             if (manual) notify('An update check is already running.');
             return;
@@ -247,9 +206,8 @@
         const attempt = Math.max(Date.now(), (Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0) + 1);
         GM_setValue(STORAGE.lastAttempt, attempt);
 
-        const { primary, fallback } = readCachedSources();
-        const previousSource = primary || fallback;
-        const etag = primary ? GM_getValue(STORAGE.etag, '') : '';
+        const previousSource = readCachedSource();
+        const etag = previousSource ? GM_getValue(STORAGE.etag, '') : '';
         const headers = {
             Accept: 'application/vnd.github.raw+json',
             'X-GitHub-Api-Version': '2022-11-28',
@@ -275,13 +233,10 @@
             onload(response) {
                 updateInFlight = false;
 
-                // A later check or an offline rollback can invalidate this response.
-                // Never let it restore stale source bytes or the wrong ETag.
-                // For simultaneous first installs let the first working download
-                // populate the empty cache; the other page starts that same core.
-                if ((primary && GM_getValue(STORAGE.lastAttempt, 0) !== attempt) ||
-                    GM_getValue(STORAGE.source, '') !== primary) {
-                    if (executeIfEmpty && !activeSource) startCachedCore();
+                // Ignore late responses. Concurrent first installs start the first working download.
+                if ((previousSource && GM_getValue(STORAGE.lastAttempt, 0) !== attempt) ||
+                    GM_getValue(STORAGE.source, '') !== previousSource) {
+                    if (!activeSource) startCachedCore();
                     if (manual) notify('Another tab updated the cache or started a newer check. Check shared-core status.');
                     return;
                 }
@@ -308,19 +263,16 @@
                 }
 
                 const changed = nextSource !== previousSource;
-                let executedNow = false;
-                if (executeIfEmpty && !activeSource && !previousSource) {
-                    if (!executeSharedCore(nextSource, 'downloaded shared core')) {
-                        fail(`Shared core ${version} could not start and was not saved.`);
-                        return;
-                    }
-                    executedNow = true;
+                const startNow = !activeSource && !previousSource;
+                if (startNow && !executeSharedCore(nextSource, 'downloaded shared core')) {
+                    fail(`Shared core ${version} could not start and was not saved.`);
+                    return;
                 }
 
-                cacheSharedCore(nextSource, previousSource, response);
+                cacheSharedCore(nextSource, response);
 
                 if (manual) {
-                    notify(executedNow
+                    notify(startNow
                         ? `Shared core ${version} was saved and started.`
                         : changed
                         ? `Shared core ${version} was saved. Reload the page to use it.`
@@ -339,16 +291,15 @@
     }
 
     GM_registerMenuCommand('Check for shared-core updates now', () => {
-        checkForSharedCoreUpdate({ manual: true, executeIfEmpty: !activeSource });
+        checkForSharedCoreUpdate({ manual: true });
     });
 
     GM_registerMenuCommand('Show shared-core status', () => {
-        const { primary, fallback } = readCachedSources();
+        const cached = readCachedSource();
         const lastAttempt = Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0;
         const details = [
             `Active: ${activeSource ? sharedCoreVersion(activeSource) : 'none'}`,
-            `Cached: ${primary ? sharedCoreVersion(primary) : 'none'}`,
-            `Rollback: ${fallback ? sharedCoreVersion(fallback) : 'none'}`,
+            `Cached: ${cached ? sharedCoreVersion(cached) : 'none'}`,
             `Confirm artist/label jobs: ${globalThis.BEATPORTDL_CONFIG.confirmLargeJobs ? 'yes' : 'no'}`,
             `Local-only downloads: ${globalThis.BEATPORTDL_CONFIG.localOnly ? 'yes' : 'no'}`,
             `Last update check: ${lastAttempt ? new Date(lastAttempt).toLocaleString() : 'never'}`,
@@ -358,7 +309,7 @@
 
     GM_registerMenuCommand('Toggle artist/label confirmation', () => {
         const next = !globalThis.BEATPORTDL_CONFIG.confirmLargeJobs;
-        GM_setValue(STORAGE.confirmLargeJobs, next);
+        GM_setValue(CONFIRM_LARGE_JOBS_KEY, next);
         notify(`Artist/label confirmation is now ${next ? 'enabled' : 'disabled'}.`);
     });
 
@@ -378,6 +329,6 @@
     const lastAttempt = Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0;
     const retryInterval = activeSource ? UPDATE_INTERVAL : EMPTY_CACHE_RETRY_INTERVAL;
     if (Date.now() - lastAttempt >= retryInterval) {
-        checkForSharedCoreUpdate({ executeIfEmpty: !activeSource });
+        checkForSharedCoreUpdate();
     }
 })();
