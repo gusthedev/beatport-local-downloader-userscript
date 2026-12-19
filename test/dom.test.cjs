@@ -123,9 +123,19 @@ test('a recycled row keeps one action for the final track across promise and tex
 test('row batching places one action and releases listeners for removed media',async t=>{
  const h=setup(t);await h.settle();
  assert.equal(h.w.document.querySelectorAll('article button').length,1);
- assert.equal(h.listeners.size,3); // two media keys plus queue error acknowledgment
+ assert.equal(h.listeners.size,4); // submission, download, destination and error acknowledgment
  h.w.document.querySelector('article').remove();h.w.history.pushState({},'', '/genre/house/5');h.w.document.querySelector('h1').remove();await h.settle();
  assert.equal(h.listeners.size,1); // queue error acknowledgment remains active
+});
+test('a late cross-tab destination update refreshes an unchanged download timestamp', async t => {
+ const h = setup(t, new Map([['beatport.downloaded.v1.track:123', Date.now()]]));
+ await h.settle();
+ const button = h.w.document.querySelector('article button');
+ h.w.GM_setValue('beatport.destinations.v1.track:123', 1);
+ assert.equal(button.textContent, '✓ᴸ');
+ h.w.GM_setValue('beatport.destinations.v1.track:123', 3);
+ assert.equal(button.dataset.saved, 'Local and Venus');
+ assert.equal(button.textContent, '✓');
 });
 test('submission state survives navigation and receives cross-tab updates; expiry is pruned',async t=>{
  const h=setup(t);await h.settle();const key='beatport.submitted.v1.track:123';

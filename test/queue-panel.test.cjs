@@ -184,6 +184,25 @@ test('failed icon retries its original job without changing the default',async t
     assert(!h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/jobs')));
 });
 
+for (const state of ['failed','waiting_venus']) {
+    test(`failed icon retains its original ${state} retry target after a status outage`, async t => {
+        const issue = {id:'original',media_key:'track:123',mode:'local',state,error:'Fixture failure'};
+        const h = enhanced(t, {issues:[issue]});
+        await h.settle();
+        const restore = failQueueRequests(h);
+        h.w.document.dispatchEvent(new h.w.Event('visibilitychange')); await h.settle();
+        restore();
+        const icon = h.w.document.querySelector('article button');
+        assert.equal(icon.textContent, '!');
+        let prompt;
+        h.w.confirm = message => { prompt = message; return true; };
+        icon.click(); await h.settle();
+        assert.equal(prompt, (state === 'failed' ? 'Retry download' : 'Retry transfer') + ' · Local only?');
+        assert.deepEqual(actionPosts(h).map(r => [new URL(r.url).pathname, JSON.parse(r.data)]), [['/retry',{id:issue.id}]]);
+        assert.equal(h.w.BEATPORTDL_CONFIG.localOnly,false);
+    });
+}
+
 test('history search is paged and ignores late responses when changing views',async t=>{
     const h=enhanced(t,{history_count:45},path=>path==='/browse'?{jobs:[{id:'x',title:'First',state:'completed'}],more:true}:null);
     await h.settle();const clock=queueClock(h);
@@ -366,6 +385,29 @@ test('Send to Venus routes by ID only, preserves default and never posts a new U
     assert.deepEqual(JSON.parse(h.requests.find(r=>r.url.endsWith('/send-to-venus')).data),{id:job.id});
     assert.equal(h.w.BEATPORTDL_CONFIG.localOnly,true);
     assert(!h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/jobs')));
+});
+
+test('a delayed transfer respects later navigation and does not clear unsaved account fields', async t => {
+    const job = {id:'original',state:'completed',mode:'local',title:'Example',can_send:true};
+    const h = enhanced(t,{},p => p === '/browse' ? {jobs:[job],more:false} : null);
+    await h.settle();
+    let transfer;
+    const original = h.w.GM_xmlhttpRequest;
+    h.w.GM_xmlhttpRequest = r => r.url.endsWith('/send-to-venus') ? (transfer=r) : original(r);
+    h.w.confirm = () => true;
+    h.q('[data-view=history]').click(); await h.settle();
+    h.q('[data-history-jobs] button').click(); await h.settle();
+    h.q('[data-view=settings]').click();
+    await clickSummary(h.q('[data-account]'));
+    h.q('[data-account-username]').value = 'fixture';
+    h.q('[data-account-password]').value = 'unsaved';
+    const before = h.requests.filter(r => r.url.endsWith('/summary')).length;
+    transfer.onload({status:200,responseText:'{"accepted":true}'}); await h.settle();
+    assert.equal(h.q('[data-view=settings]').getAttribute('aria-pressed'),'true');
+    assert.equal(h.q('[data-account-username]').value,'fixture');
+    assert.equal(h.q('[data-account-password]').value,'unsaved');
+    assert.equal(h.requests.filter(r => r.url.endsWith('/summary')).length, before+1);
+    assert(!h.requests.some(r => r.url.endsWith('/account')));
 });
 
 test('confirmed downloads backfill cleared history and survive sleeping helper and new pages', async t => {
@@ -1260,6 +1302,74 @@ test('a browser-origin rejection is not mislabeled as broken pairing', async t =
     assert.doesNotMatch(h.q('[data-pairing-status]').textContent,/needs repair/);
 });
 
+for (const result of ['success','rejection','network error']) {
+    test(`replaced pairing ignores a stale ${result} from the previous credential`, async t => {
+        const h = setup(t, sharedStorage(), {deferJobs:true});
+        let token = 'a'.repeat(64);
+        h.w.BEATPORTDL_CONFIG.getHelperToken = () => token;
+        h.w.BEATPORTDL_CONFIG.setHelperToken = value => { token=value; };
+        h.open(); // Startup discovery and the foreground status read both use the old pairing.
+        h.q('[data-token]').value = 'b'.repeat(64);
+        h.q('[data-save]').click();
+        for (const r of queueReads(h).reverse()) {
+            if (result === 'network error') r.onerror();
+            else if (result === 'rejection') r.onload({status:403,responseText:'{"code":"pairing_required","error":"Previous key refused"}'});
+            else r.onload({status:200,responseText:'{"jobs":[{"id":"old","state":"queued","title":"Stale work"}]}'});
+            await h.settle();
+        }
+        assert.match(h.q('[data-pairing-status]').textContent,/Pairing saved/);
+        assert.equal(h.q('[data-wake]').hidden,false);
+        assert.match(h.q('[data-message]').textContent,/Paired\. Click Start/);
+        assert.doesNotMatch(h.q('[data-jobs]').textContent,/Stale work/);
+        h.q('[data-wake]').click(); await h.settle();
+        const read=queueReads(h).at(-1);
+        assert.equal(read.headers.Authorization,'Bearer ' + token);
+        read.onload({status:200,responseText:'{"jobs":[]}'}); await h.settle();
+        assert.equal(h.q('[data-pairing-status]').hidden,true);
+    });
+}
+
+test('a late status success cannot undo a newer action connection failure', async t => {
+    const h = setup(t, sharedStorage(), {deferJobs:true,deferActions:true});
+    await respondQueueRead(h,0,{});
+    h.open();
+    h.q('[data-connect]').click(); await h.settle();
+    actionPosts(h)[0].onerror(); await h.settle();
+    await respondQueueRead(h,1,{});
+    assert.match(h.q('[data-pairing-status]').textContent,/helper asleep or unavailable/);
+    assert.equal(h.q('[data-online]').textContent,'');
+    assert.equal(h.q('[data-wake]').hidden,false,'the older poll cannot hide reconnect');
+    assert.equal(h.q('[data-auto-pair]').hidden,true);
+});
+
+test('an old status rejection cannot replace a newer successful health check', async t => {
+    const h = setup(t, sharedStorage(), {deferJobs:true,deferActions:true});
+    await respondQueueRead(h,0,{});
+    h.open();
+    h.q('[data-connect]').click(); await h.settle(); // Health succeeded; the actual action is outstanding.
+    queueReads(h)[1].onload({status:403,responseText:'{"code":"pairing_required","error":"Old refusal"}'});
+    await h.settle();
+    assert.equal(h.q('[data-pairing-status]').textContent,'Connected to local helper');
+    assert.equal(h.q('[data-wake]').hidden,true);
+    assert.doesNotMatch(h.q('[data-message]').textContent,/refusal|pairing|Earlier request/i);
+    assert.equal(actionPosts(h).length,1);
+});
+
+test('changing pairing during the pre-action health check never reroutes a mutation to the replacement key', async t => {
+    const h = setup(t); await h.settle();
+    let token = 'a'.repeat(64), health;
+    h.w.BEATPORTDL_CONFIG.getHelperToken = () => token;
+    h.w.BEATPORTDL_CONFIG.setHelperToken = value => { token=value; };
+    const respond = h.w.GM_xmlhttpRequest;
+    h.w.GM_xmlhttpRequest = r => r.url.endsWith('/health') ? (health=r) : respond(r);
+    h.q('[data-connect]').click(); await h.settle();
+    h.q('[data-token]').value = 'b'.repeat(64); h.q('[data-save]').click();
+    health.onload({status:200,responseText:'{"ok":true}'}); await h.settle();
+    assert.equal(actionPosts(h).length,0);
+    assert.equal(h.downloads.length,0);
+    assert.match(h.q('[data-pairing-status]').textContent,/Pairing saved/);
+});
+
 // Control only window timers; lifecycle tests never wait on wall-clock polling.
 function queueClock(h) {
     let nextId = 1;
@@ -1853,6 +1963,23 @@ for (const lifecycle of ['visibility', 'bfcache']) {
             h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
         } else h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow', {persisted:true}));
     }
+
+    test(`${lifecycle}: a pending read cannot acknowledge unseen Issues until the tab returns`, async t => {
+        const storage = sharedStorage({[ALERTS_SINCE_KEY]:50});
+        const h = enhanced(t,{},()=>null,storage);
+        await h.settle();
+        h.q('[data-view=issues]').click();
+        let read;
+        h.w.GM_xmlhttpRequest = r => { read=r; };
+        h.w.document.dispatchEvent(new h.w.Event('visibilitychange')); await h.settle();
+        assert(read.url.endsWith('/summary'));
+        suspend(h);
+        read.onload({status:200,responseText:JSON.stringify({...h.data,issues:[failure('unseen',100)]})});
+        await h.settle();
+        assert.equal(storage.get(SEEN_KEY)?.unseen,undefined);
+        restore(h); await h.settle();
+        assert.equal(storage.get(SEEN_KEY)?.unseen,100);
+    });
 
     for (const pendingRead of [false, true]) {
         test(`${lifecycle}: successful action while suspended retains refresh ${pendingRead ? 'behind a pending read' : 'without a running read'}`, async t => {
