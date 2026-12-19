@@ -306,6 +306,41 @@ async function clickSummary(details) {
     assert.equal(details.open, !wasOpen);
 }
 
+test('Transfer stays available across paginated queues even when all prepared files are off page',async t=>{
+    const jobs=Array.from({length:60},(_,i)=>({id:String(i),title:'Track '+i,state:'queued'}));
+    const h=enhanced(t,{current_count:61,jobs,waiting_count:1,venus:true},
+        route=>route==='/browse'?{jobs:jobs.slice(0,30),more:true}:null);
+    await h.settle();
+    assert.equal(h.q('[data-transfer]').hidden,false);
+    h.q('[data-next]').click();await h.settle();
+    assert.equal(h.q('[data-transfer]').hidden,false);
+    h.data.paused=true;
+    h.q('[data-transfer]').click();await h.settle();
+    assert.equal(h.requests.filter(r=>r.url.endsWith('/connect')).length,1);
+    assert.equal(h.q('[data-transfer]').hidden,true);
+});
+
+test('revision-aware compact polling keeps issues until the helper reports a change',async t=>{
+    const revision='a'.repeat(64);
+    let changed=false;
+    const h=enhanced(t,{issues:[failure('pending',100)],issues_revision:revision,retryable_count:1},(path,r)=>{
+        if(path!=='/summary') return null;
+        assert.equal(r.headers['X-Beatport-Issues'],revision);
+        return {panel_version:2,jobs:[],issues_revision:changed?'b'.repeat(64):revision,
+            ...(changed?{issues:[],retryable_count:0}:{})};
+    });
+    await h.settle();
+    h.q('[data-view=issues]').click();
+    for(const count of [1,0]){
+        changed=!count;
+        h.q('[data-close]').click();h.q('[data-toggle]').click();await h.settle();
+        assert.equal(h.q('[data-issues]').children.length,count);
+        assert.equal(h.q('[data-retry-failed]').hidden,!count);
+    }
+    assert.equal(h.requests.filter(r=>r.url.endsWith('/summary')).length,2);
+    assert(!h.requests.some(r=>r.method==='POST'));
+});
+
 test('groups waiting files and sends only job identifiers for pending actions',async t=>{
     const jobs=['queued','waiting_venus','waiting_venus'].map((state,i)=>({id:String(i).repeat(32),state,title:'Example '+i,mode:'library',can_cancel:i===0}));
     const h=enhanced(t,{jobs,current_count:3,waiting_count:2,paused:true});
@@ -877,6 +912,19 @@ test('a new failure after retry needs a new review and an older tab cannot lower
     assert.equal(b.shadow.querySelector('[data-toggle]').classList.contains('needs-attention'), false);
 });
 
+test('a full Issues review survives reload beyond 200 jobs and a fresh failure still alerts',async t=>{
+    const storage=sharedStorage({[ALERTS_SINCE_KEY]:50});
+    const issues=Array.from({length:221},(_,i)=>failure('issue'+i,100+i));
+    const h=enhanced(t,{issues},undefined,storage);await h.settle();
+    h.q('[data-view=issues]').click();h.q('[data-close]').click();
+    assert.equal(h.q('[data-toggle]').textContent,'Downloads');
+    const b=enhanced(t,{issues},undefined,storage);await b.settle();b.q('[data-close]').click();
+    assert.equal(b.q('[data-toggle]').textContent,'Downloads');
+    issues[0]=failure('issue0',500);
+    b.q('[data-toggle]').click();await b.settle();b.q('[data-close]').click();
+    assert.equal(b.q('[data-toggle]').textContent,'Downloads · 1 to check');
+});
+
 test('concurrent merges keep the newest 200 entries with a stable tie-break at the cap', async t => {
     const initial = Object.fromEntries(Array.from({length:199}, (_, i) => ['old' + i, 100]));
     const storage = sharedStorage({[ALERTS_SINCE_KEY]:50, [SEEN_KEY]:initial});
@@ -975,7 +1023,8 @@ test('idle countdown displays minutes and seconds without sending keepalive requ
     assert.equal(h.requests.filter(r=>r.method==='POST').length,0);
     h.setSnapshot({active:true,idle_remaining:null});
     h.shadow.querySelector('[data-close]').click();h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.match(h.shadow.querySelector('[data-sleep]').textContent,/stays awake while working/);
+    assert.equal(h.shadow.querySelector('[data-sleep]').hidden,true);
+    assert.equal(h.shadow.querySelector('[data-sleep]').textContent,'');
 });
 
 test('Start reconnect observes the queue without resuming or retrying', async t => {

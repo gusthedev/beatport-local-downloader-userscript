@@ -4,7 +4,7 @@ This repository contains the public browser side of a local Beatport download qu
 
 ## On-demand macOS activation
 
-Core **2.1.2** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
+Core **2.1.3** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
 
 Only explicit actions use the activation socket at `127.0.0.1:17855`. Page-load discovery, queue polling and confirmed-download synchronization always use `127.0.0.1:17854`, which is available only while the helper runs. Opening Beatport, opening the queue panel, returning to a tab, or background retries cannot start the helper. The helper still exits after three idle minutes; status reads never extend that deadline. No helper process runs at login or remains alive between uses.
 
@@ -16,26 +16,26 @@ The panel starts collapsed near the top edge, away from the player. It can move 
 
 The collapsed button always names the destination for **new** requests. The panel remembers its side; changing the destination does not redirect existing jobs. Right-click a media button (or press Shift+F10 while focused) for a one-time override. Shift-click still copies the link. An explicitly confirmed repeat can bypass recent-file suppression, never duplicate active work or overwrite a stored file.
 
-- **Queue** shows the current phase, prepared file counts, grouped transfers and pending work. Move an item to the front, or cancel a job that has not started. Pause takes effect after the current job.
-- **Issues** includes all unresolved failures, even those hidden by clearing history. Retry one job, retry a prepared transfer without re-downloading it, or confirm Retry all. A red failure icon retries the original job after confirmation. Temporary network errors get at most two automatic retries; permission and credential failures do not enter that loop.
+- **Queue** shows the current phase, prepared file counts, grouped transfers and pending work. Move an item to the front, or cancel a job that has not started. Pause takes effect after the current job. **Transfer prepared files** stays available when idle and connected, even if the waiting jobs are on another page.
+- **Issues** includes all unresolved failures, even those hidden by clearing history. Retry one job, retry a prepared transfer without re-downloading it, or confirm Retry all. A red failure icon retries the original job after confirmation. Temporary network errors get at most two automatic retries; permission and credential failures do not enter that loop. Reviewing Issues acknowledges the full list, including more than 200 entries. A later failure of the same job alerts again.
 - **History** loads pages on demand. Search by artist, track or release, filter destination and dates, or include cleared entries. These filters stay in History when you switch views and never apply to Queue pages. Clearing hides entries but keeps saved records and audio. **Send to Venus** uses the verified local M4A and keeps the original, without re-downloading or converting. Missing or changed files are rejected; acapellas and tools stay local.
 - **More** holds the list importer, account and pairing controls. Pasted URLs are normalized and deduplicated by media ID. The summary separates new jobs, retries, existing items and invalid lines. Invalid lines stay in the input for correction.
 
 The updated helper advertises these capabilities. Older helpers retain the basic queue and recent history. A clock marks queued work; blue indicates activity, amber indicates a pending transfer, and red indicates an issue. **✓ᴸ** means a recorded local-only download. Hover or focus for status and the recorded destination(s).
 
-Core 2.0.14 restores **✓ downloaded** marks from the helper's saved completed-job records, including jobs submitted through TXT files or pasted lists. These marks have no expiry and remain visible after clearing History, reloading/navigating, or the helper going to sleep. A new or reset browser needs one successful connection to helper 2.0.6+ to rebuild its own cache: use **Start / reconnect** once if it is asleep. Regular queue observations check a compact revision; the full ID/timestamp list is fetched only when it changes. Reads never wake the helper or extend its idle time. Failed/incomplete jobs are not confirmed; later failed retries do not erase earlier successful downloads. Collection records mark the collection ID, not individual track IDs absent from the saved records. A checkmark means downloaded previously, not that the file is still present on disk today.
+The browser restores **✓ downloaded** marks from the helper's saved completed-job records, including jobs submitted through TXT files or pasted lists. These marks have no expiry and remain visible after clearing History, reloading/navigating, or the helper going to sleep. A new or reset browser needs one successful connection to helper 2.0.6+ to rebuild its own cache: use **Start / reconnect** once if it is asleep. Regular queue observations check a compact revision; the full ID/timestamp list is fetched only when it changes. Reads never wake the helper or extend its idle time. Failed/incomplete jobs are not confirmed; later failed retries do not erase earlier successful downloads. Collection records mark the collection ID, not individual track IDs absent from the saved records. A checkmark means downloaded previously, not that the file is still present on disk today.
 
-Core 2.0.15 retains the latest download revision observed while a record read is in progress, then fetches it if still needed—even when the queue has become idle. Overlapping observations are coalesced, and records already received or cached by another tab avoid an extra read. Synchronization adds no timers or helper wake-ups; failed reads preserve checkmarks and can recover on a later normal queue observation.
+Queue status reads coalesce overlapping download updates. Helper 3.1.3 also advertises an Issues revision. When it matches, the next summary reuses the previous list without asking SQLite to load and format every failure. Older helpers still send complete snapshots.
 
-Core 2.0.16 retains a status refresh after successful queue actions, including Retry, Pause/Resume, and Clear History, even if a status request is already running. Overlapping actions share a fresh read after the outstanding request finishes; superseded responses cannot replace queue status. Hidden or suspended pages retain the refresh until restored. Failed actions are not retried automatically.
+The core retains a status refresh after successful queue actions, including Retry, Pause/Resume, and Clear History, even if a status request is already running. Overlapping actions share a fresh read after the outstanding request finishes; superseded responses cannot replace queue status. Hidden or suspended pages retain the refresh until restored. Failed actions are not retried automatically.
 
 Track, artist, and label actions stay beside metadata, outside artwork, waveform, and playback controls. Saved checkmarks apply to both rows and the player. Partial row updates and nested marquee text are reconciled without duplicate controls; recycled now-playing links cannot inherit another track's temporary feedback. Download-button pointer events and Enter/Space activation do not also trigger row or player shortcuts; normal player controls and the Safari 27 buffering fix are unchanged.
 
-Core 2.0.18 excludes decorative scrolling-text copies from download actions and accessible names. Where download buttons sit inside a marquee, names truncate to fit while buttons stay stationary and visible; full names remain in the download-button tooltips. Artwork, waveform, player controls, and marquees without download actions are unchanged.
+The core excludes decorative scrolling-text copies from download actions and accessible names. Where download buttons sit inside a marquee, names truncate to fit while buttons stay stationary and visible; full names remain in the download-button tooltips. Artwork, waveform, player controls, and marquees without download actions are unchanged.
 
-Core **2.1.2** batches DOM changes into one scan per animation frame. Test hooks are available only in test mode. Older or incomplete loaders receive an update instruction before controls are added.
+Page changes are batched once per animation frame; listener cleanup reuses the button registry. Test hooks are available only in test mode. Older or incomplete loaders receive an update instruction before controls are added.
 
-Core **2.0.20** handles Safari 27 mouse presses that deliver pointer-down/up without a click. Download controls activate once on a matching primary mouse release and consume any following native click, including after a repeat-download confirmation is cancelled. Dragged, cancelled, detached, disabled, or recycled controls do not activate. Shift-click copying, confirmation prompts, keyboard activation, player isolation, and Chrome's normal click handling remain intact. No loader reinstall or pairing change is needed.
+The core handles Safari 27 mouse presses that deliver pointer-down/up without a click. Download controls activate once on a matching primary mouse release and consume any following native click, including after a repeat-download confirmation is cancelled. Dragged, cancelled, detached, disabled, or recycled controls do not activate. Shift-click copying, confirmation prompts, keyboard activation, player isolation, and Chrome's normal click handling remain intact.
 
 The shared core turns the collapsed Downloads button red for new, unreviewed failures. Opening Issues acknowledges them (History on older helpers); pre-existing historical failures do not trigger a new alert after first installing this feature. Completed jobs use one line, e.g. **Delivered to Venus** or **3/3 files delivered locally**. A same-folder, same-filename collision is shown as **Duplicate**, leaving the existing file untouched (requires the updated private helper).
 
@@ -45,7 +45,7 @@ Startup discovery yields to foreground queue polling as soon as polling begins. 
 
 The updated helper stays available for three idle minutes, then exits completely. The panel shows the helper's actual remaining minutes/seconds, with a lightweight status refresh while visible to account for activity in other tabs. Status reads never extend the idle deadline. Work in progress keeps the helper awake. **Start / reconnect** wakes the helper and refreshes status without resuming a paused queue. Use **Resume queue** to unpause. Use **Connect Venus** or **Transfer prepared files** to deliver staged work.
 
-Core 2.0.12 adds **Beatport account** in the download panel. Enter the downloader username and password and choose **Save downloader account**. This updates both download modes in the existing private local configuration, clears cached sessions, and signs in on the next download; it does not change the Beatport website login or automatically retry failures. Wait for the current job to finish (or use Pause after current job) before saving. Passwords are never fetched or displayed, never saved in userscript/browser storage, and only submitted to the authenticated loopback helper. Fields clear after submission, on closing the panel/account section, and on leaving the page. This requires local helper 2.0.5 or newer; no extra loader permission is needed.
+The core adds **Beatport account** in the download panel. Enter the downloader username and password and choose **Save downloader account**. This updates both download modes in the existing private local configuration, clears cached sessions, and signs in on the next download; it does not change the Beatport website login or automatically retry failures. Wait for the current job to finish (or use Pause after current job) before saving. Passwords are never fetched or displayed, never saved in userscript/browser storage, and only submitted to the authenticated loopback helper. Fields clear after submission, on closing the panel/account section, and on leaving the page. This requires local helper 2.0.5 or newer; no extra loader permission is needed.
 
 When mounted, Venus appears as a status instead of a disabled button. Connection actions stay hidden in local mode unless there are pending transfers. The UI only requests a connection; private network identity checks and credentials stay in the helper.
 
@@ -55,7 +55,7 @@ Requests use Tampermonkey's localhost grant and authenticated loopback requests.
 
 The private helper accepts Safari's UUID-shaped `safari-web-extension://` request origin only with the correct private bearer key and exact loopback Host. Ordinary foreign website origins remain blocked. Address/origin rejections are reported separately from an invalid pairing key.
 
-The existing TXT batch/retry workflow remains supported by the local queue. Browser jobs no longer produce one TXT per track. An offline helper is not treated as a failed download; accepted work remains saved locally.
+For manual retries with helper 3.1.3, change only the `.log` extension to `.txt`: `beatportdl-localonly-retry-failed.log` stays local; `beatportdl-retry-failed.log` targets the library. The original mixed retry filename recovers saved local-only failures. **Issues → Retry** is the simplest way to preserve the original destination. A failed **Send to Venus** retries the verified copy by ID; a fresh URL submission does not reuse that failed copy. Browser clicks still create no per-track TXT files.
 
 ## Features
 
@@ -77,8 +77,8 @@ Current versions on `main`:
 
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
-| Loader (`beatport-local-loader.user.js`) | **1.6.6** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.1.2** | Downloaded, validated, and cached by the loader. |
+| Loader (`beatport-local-loader.user.js`) | **1.6.7** | Installed and updated by Tampermonkey. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.1.3** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -86,7 +86,7 @@ Disable or remove older copies of **Beatport Local FLAC Download (Hazel)** after
 
 ## Updates
 
-Update **Beatport Local Download Loader** to **1.6.6** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or settings reset. This preserves pairing, routing and wake preferences. Updating the core alone does not change how the loader caches it.
+Update **Beatport Local Download Loader** to **1.6.7** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or settings reset. This preserves pairing, routing and wake preferences. The loader distinguishes the active version from a newer cached version. An empty second tab adopts a successful first download without a duplicate request. Running tabs are never hot-swapped.
 
 **Pairing:** A public update never sets or clears the pairing code. A private installer can fill a missing or malformed code. The first numbered private installer preserves a valid existing code and records its build number (the fourth version component). Only a newer private build can automatically replace a valid code. Reloading, reopening a tab or receiving an older build won't undo **Save pairing**. The marker stores just the build number, not another copy of the code.
 
@@ -97,11 +97,11 @@ If a valid-looking but rejected code survives migration, request **Pair this bro
 
 On first use, the loader downloads, validates, and starts the shared core. After that it tries the cached core at `document-start`. With an active core, automatic update checks on page load run at most hourly using conditional requests. A newer core is cached for the next Beatport page load.
 
-Loader **1.6.6** keeps one core for offline startup. It removes the previous spare copy and its startup marker. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
+Loader **1.6.7** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.2**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.3**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
 
-Core 2.0.13 restores native Enter/Space expand-and-collapse behavior for the **Beatport account** summary without submitting credentials. Enter in either credential field still saves; the Save button retains native keyboard activation. Active-job restrictions and credential clearing remain in place.
+Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 
 ### Safari 27 playback
 

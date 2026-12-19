@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.2
+// @version      2.1.3
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.2';
+    const CORE_VERSION = '2.1.3';
     const TEST_CONFIG = globalThis.__TM_BEATPORTDL_TEST_MODE__;
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
@@ -186,7 +186,6 @@
                 url: url.href,
                 type,
                 id,
-                libraryPlaylist: Boolean(libraryPlaylistMatch),
             };
         } catch {
             return null;
@@ -370,12 +369,10 @@
             if (!icons.size) iconsByKey.delete(id);
         }
         const visible = new Set();
-        document.querySelectorAll(`.${ICON_CLASS}`).forEach(icon => {
-            if (icon._tmBeatportMedia) {
-                visible.add(submissionKey(icon._tmBeatportMedia));
-                visible.add(DOWNLOAD_PREFIX + mediaKey(icon._tmBeatportMedia));
-            }
-        });
+        for (const id of iconsByKey.keys()) {
+            visible.add(SUBMISSION_PREFIX + id);
+            visible.add(DOWNLOAD_PREFIX + id);
+        }
         for (const [key, listener] of watchedSubmissions) {
             if (!visible.has(key)) {
                 GM_removeValueChangeListener(listener);
@@ -1048,8 +1045,7 @@
         if (!queuePanel) return;
         const label = queuePanel.querySelector('[data-sleep]');
         label.hidden = !queueLastSnapshot || !!queueLastSnapshot.active || !queueSleepAt;
-        if (queueLastSnapshot?.active) { label.textContent = 'Helper stays awake while working.'; return; }
-        if (!queueSleepAt || !queueLastSnapshot) return;
+        if (label.hidden) { label.textContent = ''; return; }
         const seconds = Math.max(0, Math.ceil((queueSleepAt - performance.now()) / 1000));
         label.textContent = `Helper sleeps in ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
         if (queuePanel.querySelector('[data-panel]').hidden || document.hidden || queuePageHidden) return;
@@ -1080,15 +1076,26 @@
                 }
             }
         }
-        // Deterministic pruning also makes simultaneous capped writes converge.
+        // Bound historical churn, but never shrink an entire review (>200)
+        // when it propagates to another tab or survives a reload.
+        const limit = Math.max(200, ...records.map(record => record && typeof record === 'object' ? Object.keys(record).length : 0));
         return Object.fromEntries(Object.entries(merged)
-            .sort((a,b) => b[1]-a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0,200));
+            .sort((a,b) => b[1]-a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0,limit));
     }
 
     function syncQueueErrorsSeen(...records) {
         let saved = {};
         try { if (typeof GM_getValue === 'function') saved = GM_getValue(QUEUE_ERROR_SEEN_KEY, {}); } catch {}
         queueErrorsSeen = mergeQueueErrorsSeen(queueErrorsSeen, saved, ...records);
+        // A newer resolved issue must not displace a still-visible, older one.
+        if (modernQueue() && view === 'issues' && !field('panel').hidden) {
+            for (const job of queueLastSnapshot.issues || []) {
+                const stamp = Number(job.updated);
+                if (stamp >= queueErrorAlertsSince && Number.isFinite(stamp)) {
+                    queueErrorsSeen[job.id] = Math.max(queueErrorsSeen[job.id] || 0, stamp);
+                }
+            }
+        }
         const entries = Object.entries(queueErrorsSeen);
         const same = saved && typeof saved === 'object' && !Array.isArray(saved)
             && Object.keys(saved).length === entries.length && entries.every(([id, stamp]) => saved[id] === stamp);
@@ -1163,7 +1170,7 @@
         }
     }
 
-    function helperRequest(path, data, isCurrent = () => true) {
+    function helperRequest(path, data, isCurrent = () => true, issuesRevision = '') {
         const updatePairing = state => { if (isCurrent()) pairingStatus(state); };
         const token = loaderConfig.getHelperToken?.() || '';
         if (!token) {
@@ -1172,7 +1179,8 @@
         }
         return new Promise((resolve, reject) => GM_xmlhttpRequest({
             method: data === undefined ? 'GET' : 'POST', url: HELPER_URL + path,
-            headers: { Authorization: 'Bearer ' + token, ...(data === undefined ? {} : { 'Content-Type': 'application/json' }) },
+            headers: { Authorization: 'Bearer ' + token, ...(data === undefined ? {} : { 'Content-Type': 'application/json' }),
+                ...(path === '/summary' && issuesRevision ? {'X-Beatport-Issues':issuesRevision} : {}) },
             ...(data === undefined ? {} : { data: JSON.stringify(data) }), timeout: 6000,
             onload(response) {
                 try {
@@ -1434,8 +1442,10 @@
         field('settings').hidden = view !== 'settings';
         field('queue-body').hidden = view !== 'queue';
         field('issues-body').hidden = view !== 'issues';
+        const ready = snapshot.waiting_count ?? current.filter(job => job.state === 'waiting_venus' && !job.error).length;
+        field('transfer').hidden = view !== 'queue' || !ready || !snapshot.venus || snapshot.active || snapshot.paused;
         if (view === 'history' || (view === 'queue' && total > 60)) {
-            field('waiting').hidden = field('transfer').hidden = true;
+            field('waiting').hidden = true;
             browse(snapshot);
             return;
         }
@@ -1449,7 +1459,6 @@
         field('waiting-title').textContent = waiting.length + (snapshot.venus ? ' ready to transfer' : ' waiting for Venus') + ' · saved on this Mac';
         if (field('waiting').open) renderRows(field('waiting-list'),waiting,'');
         field('waiting-note').textContent = snapshot.venus ? '' : (snapshot.note || '').replace(/^\d+ prepared job\(s\) saved locally\.\s*/,'');
-        field('transfer').hidden = !waiting.length || !snapshot.venus || snapshot.active || snapshot.paused;
     }
 
     function renderQueue(snapshot) {
@@ -1509,8 +1518,14 @@
         // longer publish queue or connection state, even if this poll fails.
         queuePollStarted = true;
         try {
-            const snapshot = await helperRequest(modernQueue() ? '/summary' : '/jobs', undefined, isCurrent);
+            const last = queueLastSnapshot;
+            const revision = Array.isArray(last?.issues) && /^[a-f0-9]{64}$/.test(last.issues_revision || '') ? last.issues_revision : '';
+            const snapshot = await helperRequest(modernQueue() ? '/summary' : '/jobs', undefined, isCurrent, revision);
             if (!isCurrent()) return;
+            if (revision && snapshot.issues_revision === revision && !snapshot.issues) {
+                snapshot.issues = last.issues;
+                snapshot.retryable_count = last.issues.length;
+            }
             if (!document.hidden && !field('panel').hidden) positionQueue();
             queueRetryPending = false;
             queueRetryAttempt = 0;
@@ -1664,30 +1679,25 @@
             button,input,textarea,select { font:inherit; }
             button,select { color:#f0f7f3;background:#26352e;border:1px solid #526258;border-radius:6px;padding:7px 9px;cursor:pointer; }
             button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible { outline:2px solid #01ff95;outline-offset:2px; }
-            [data-toggle] { pointer-events:auto;display:block;margin-left:auto;font:12px system-ui;padding:7px 9px; }
+            [data-toggle] { pointer-events:auto;display:block;margin-left:auto;font:600 12px system-ui;padding:9px 13px;background:#141e1b;border-color:#41514a;border-radius:22px;box-shadow:0 4px 14px #0004; }
             [data-toggle].needs-attention { background:#8b2424;border-color:#ff8989;color:#fff; }
-            section { pointer-events:auto;width:min(350px,calc(100vw - 24px));max-height:max(90px,calc(100dvh - 250px));overflow:auto;
-              padding:14px;margin-top:6px;border:1px solid #41534a;border-radius:10px;background:#142019;color:#eff7f2;font:13px/1.4 system-ui;box-shadow:0 6px 20px #0005; }
+            section { pointer-events:auto;display:flex;flex-direction:column;width:min(372px,calc(100vw - 16px));
+              max-height:min(max(90px,calc(100dvh - 250px)),var(--queue-height,100dvh));overflow:auto;overscroll-behavior:contain;
+              padding:0 14px 10px;margin-top:6px;border:1px solid #41534a;border-radius:15px;background:#151c1a;color:#eff7f2;font:13px/1.4 system-ui;box-shadow:0 6px 20px #0005; }
             header,.actions { display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px; }
-            [data-connect]:disabled { cursor:default; }
-            [data-account-save]:disabled { cursor:default;opacity:.55; }
             header strong { flex:1; } label,small { display:block; } small { color:#b9cbbf;overflow-wrap:anywhere; }
             select,input,textarea { max-width:100%;width:100%;margin:5px 0 9px; }
             input,textarea { background:#0e1712;color:#f0f7f3;border:1px solid #526258;border-radius:4px;padding:7px; }
-            article { border-top:1px solid #36493d;padding:10px 0;overflow-wrap:anywhere; } article strong { font-weight:600; }
+            article { border-top:1px solid #36493d;padding:11px 0;overflow-wrap:anywhere; } article strong { font-weight:600;display:block;font-size:14px;line-height:1.35; }
             [data-message] { margin:8px 0; } details { margin-top:10px; } summary { cursor:pointer; }
-            [data-toggle] { background:#141e1b;border-color:#41514a;font-weight:600;border-radius:22px;padding:9px 13px;box-shadow:0 4px 14px #0004; }
             [data-toggle]::after { content:'  ·  ' attr(data-destination);white-space:pre;color:#8af0be; }
             [data-toggle][data-destination="Local only"]::after { color:#ffdf9a; }
             [data-toggle].needs-attention::after { color:inherit; }
             [data-once] { position:fixed;pointer-events:auto;display:grid;gap:5px;padding:9px;background:#151d1a;
               border:1px solid #41514a;box-shadow:0 8px 22px #0007;border-radius:12px;font:13px system-ui; }
             [data-once] small { padding:0 4px; }
-            section { width:min(372px,calc(100vw - 16px));padding:0 14px 10px;background:#151c1a;border-radius:15px;
-              max-height:min(max(90px,calc(100dvh - 250px)),var(--queue-height,100dvh));overflow:auto;overscroll-behavior:contain; }
             section button { font-size:12px;padding:6px 9px;border-radius:8px;border:1px solid transparent;background:#29352f; }
             section button:hover:not(:disabled) { background:#364b42; } button:disabled { opacity:.55;cursor:default; }
-            section { display:flex;flex-direction:column; }
             [data-top] { flex:none;background:#151c1a;padding:10px 0 0; }
             [data-scroll] { overflow:auto;overscroll-behavior:contain;min-height:44px;scrollbar-width:thin;scrollbar-color:#48564f transparent; }
             [data-scroll] > button:not([hidden]) { margin:5px 0; }
@@ -1707,8 +1717,7 @@
             [data-nav] span:not(:empty) { background:#314039;color:#cdf7df;border-radius:6px;padding:2px 5px; }
             [data-nav] [data-issue-count]:not(:empty) { color:#ffaaa6;background:#4d2927; }
             [data-message]:empty,[data-online]:empty { display:none; }
-            article { padding:11px 0; } article:first-child { border-top:none; }
-            article strong { display:block;font-size:14px;line-height:1.35; }
+            article:first-child { border-top:none; }
             article button { margin:5px 5px 0 0; }
             article[data-state=failed] div,[data-issues] article div { color:#ffa09a; }
             article[data-state=processing] div,article[data-state=downloading] div { color:#79ebb1; }
@@ -1825,7 +1834,7 @@
             }
         }
         for (const button of queuePanel.querySelectorAll('[data-route]')) {
-            button.addEventListener('click', () => { loaderConfig.setLocalOnly(button.dataset.route === 'local'); displayRoute(); });
+            button.addEventListener('click', () => loaderConfig.setLocalOnly(button.dataset.route === 'local'));
         }
         displayRoute();
         loaderConfig.onModeChange?.(displayRoute);
