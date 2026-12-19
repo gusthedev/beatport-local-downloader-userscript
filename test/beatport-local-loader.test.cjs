@@ -74,6 +74,9 @@ function runLoader({ storageValues = {}, storage = new Map(Object.entries(storag
 }
 
 test('loader metadata permits the GitHub Contents API', () => {
+    const published = fs.readFileSync(path.join(__dirname, '..', 'loader-version.txt'), 'utf8');
+    assert.match(published, /^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}\n$/);
+    assert.equal(published.trimEnd(), loaderSource.match(/^\/\/ @version\s+(\S+)/m)[1]);
     assert.match(loaderSource, /^\/\/\s*@connect\s+api\.github\.com\s*$/m);
     assert.doesNotMatch(loaderSource, /^\/\/\s*@connect\s+raw\.githubusercontent\.com\s*$/m);
 });

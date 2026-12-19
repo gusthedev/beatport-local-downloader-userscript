@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.4
+// @version      2.1.5
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,11 +14,61 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.4';
+    const CORE_VERSION = '2.1.5';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
     if (globalThis[INSTANCE_KEY]) return;
+
+    // Snapshot the executing loader, not the core header or a published release.
+    function observedLoader() {
+        const info = typeof GM_info !== 'undefined' && GM_info?.script;
+        if (info?.name !== 'Beatport Local Download Loader' || info.namespace !== 'local.beatportdl.hazel.loader') return null;
+        return installation(info);
+    }
+    function installation(info) {
+        // Paired copies have a fourth numeric build component. It stays local.
+        if (typeof info?.version !== 'string' || !/^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2,3}$/.test(info.version)) return null;
+        return {version:info.version, lastModified:Number.isSafeInteger(info.lastModified) && info.lastModified > 0 ? info.lastModified : 0};
+    }
+    function compareVersions(a, b) {
+        const right = b.split('.').map(Number);
+        const left = a.split('.').map(Number);
+        return left[0]-right[0] || left[1]-right[1] || left[2]-right[2] || (left[3] || 0)-(right[3] || 0);
+    }
+    function newerInstallation(a, b) {
+        if (!a || !b) return a || b;
+        const dates = a.lastModified && b.lastModified && a.lastModified - b.lastModified;
+        return (dates || compareVersions(a.version,b.version) || a.lastModified-b.lastModified) >= 0 ? a : b;
+    }
+    const runningLoader = observedLoader();
+
+    // No helper, page context, caller-selected URL or executable response on this path.
+    function publishedLoaderVersion() {
+        const url = 'https://api.github.com/repos/gusthedev/beatport-local-downloader-userscript/contents/loader-version.txt?ref=main';
+        return new Promise(resolve => {
+            let request;
+            const finish = value => { window.clearTimeout(timer); resolve(value); };
+            const fail = () => finish(null);
+            const timer = window.setTimeout(() => {
+                fail();
+                try { request?.abort(); } catch {}
+            }, 12_000);
+            try {
+                request = GM_xmlhttpRequest({
+                    method:'GET', url, anonymous:true, redirect:'error', nocache:true,
+                    headers:{Accept:'application/vnd.github.raw+json'},
+                    onerror:fail, onabort:fail, ontimeout:fail,
+                    onload({status, responseText, finalUrl}) {
+                        const text = responseText;
+                        if (status !== 200 || (finalUrl && finalUrl !== url) || typeof text !== 'string' ||
+                            text.length > 64 || !/^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}(?:\r?\n)?$/.test(text)) return fail();
+                        finish(text.trimEnd());
+                    }
+                });
+            } catch { fail(); }
+        });
+    }
 
     function isSafari27(agent = '') {
         const safariVersion = agent.match(/Version\/(\d+).*Safari\//);
@@ -1165,6 +1215,7 @@
             positionQueue();
             if (modernQueue()) field('close').focus({preventScroll:true});
             if (queueLastSnapshot) drawLists();
+            checkLoaderOnOpen();
             pollQueue();
         }
     }
@@ -1177,6 +1228,68 @@
     let view = 'queue', browseEpoch = 0, browsePage = 0, browseKey = '', searchTimer;
     let pendingIcon = null;
     const modernQueue = () => queueLastSnapshot?.panel_version >= 2;
+
+    let checkLoaderOnOpen;
+    function bindLoaderSettings() {
+        const settings = field('loader-settings'), button = field('check-loader'), status = field('loader-status');
+        const installedKey = 'beatportLoader.observedInstall.v1', releaseKey = 'beatportLoader.publishedRelease.v1';
+        const visible = () => settings.open && !settings.hidden && !field('panel').hidden && !document.hidden;
+        const readInstall = () => installation(GM_getValue(installedKey, null));
+        field('versions').textContent = 'Running loader ' + (runningLoader?.version || 'unknown') + ' · Active core ' + CORE_VERSION;
+        button.disabled = !runningLoader;
+        if (!runningLoader) { checkLoaderOnOpen = () => {}; return; }
+        const lease = 20_000;
+        const pending = record => record?.owner && Date.now() >= record.at && Date.now()-record.at < lease;
+        let expiry;
+        function render() {
+            window.clearTimeout(expiry);
+            if (!visible()) return;
+            try {
+                const installed = newerInstallation(newerInstallation(runningLoader, observedLoader()), readInstall());
+                field('installed-loader').textContent = compareVersions(installed.version, runningLoader.version) > 0
+                    ? 'Loader ' + installed.version + ' installed. Reload this tab to use it.' : '';
+                const record = GM_getValue(releaseKey, null);
+                button.disabled = !!pending(record);
+                if (button.disabled) expiry = window.setTimeout(render, record.at + lease - Date.now() + 1);
+                const known = installation(record)?.version;
+                status.textContent = button.disabled ? 'Checking loader…'
+                    : record?.failed || record?.owner ? 'Could not check GitHub.' + (known ? ' Last known release: ' + known + '.' : '')
+                    : !known ? '' : compareVersions(known, installed.version) > 0
+                        ? 'Loader ' + known + ' available. Check for updates in Tampermonkey.'
+                        : 'Published loader: ' + known + '.';
+            } catch { status.textContent = 'Loader check unavailable.'; button.disabled = false; }
+        }
+        async function check(manual) {
+            if (!visible()) return;
+            try {
+                const last = GM_getValue(releaseKey, null), at = Date.now();
+                const age = at - last?.at;
+                if (pending(last) || (!manual && age >= 0 && age < 3_600_000)) return render();
+                const owner = crypto.randomUUID(), version = installation(last)?.version || '';
+                GM_setValue(releaseKey, {owner, at, version});
+                render();
+                // Let simultaneous claims from other tabs settle before issuing a request.
+                await new Promise(resolve => window.setTimeout(resolve, 100));
+                const owns = () => GM_getValue(releaseKey, null)?.owner === owner;
+                if (!owns()) return render();
+                if (!visible()) { GM_setValue(releaseKey, last); return render(); }
+                const found = await publishedLoaderVersion();
+                if (owns()) GM_setValue(releaseKey, {at, version:found || version, failed:!found});
+                render();
+            } catch { status.textContent = 'Loader check unavailable.'; button.disabled = false; }
+        }
+        try {
+            const saved = readInstall();
+            if (newerInstallation(saved, runningLoader) !== saved) GM_setValue(installedKey, runningLoader);
+            for (const key of [installedKey,releaseKey]) GM_addValueChangeListener(key, render);
+        } catch { /* Optional status hints must never block offline startup. */ }
+        checkLoaderOnOpen = () => check(false);
+        settings.addEventListener('toggle', checkLoaderOnOpen);
+        button.addEventListener('click', () => check(true));
+        document.addEventListener('visibilitychange', render);
+        window.addEventListener('focus', render);
+        window.addEventListener('pageshow', render);
+    }
 
     function showDestinationMenu(icon) {
         pendingIcon = {icon, key:mediaKey(icon._tmBeatportMedia)};
@@ -1198,6 +1311,7 @@
         field('history').open = view === 'history';
         if (view !== 'settings') clearAccountFields();
         if (queueLastSnapshot) drawLists();
+        if (view === 'settings') { field('loader-settings').open = true; checkLoaderOnOpen(); }
         updateQueueAttention();
     }
 
@@ -1317,6 +1431,7 @@
         const count = snapshot.history_count ?? history.length;
         const enhanced = modernQueue();
         field('nav').hidden = !enhanced;
+        field('loader-settings').hidden = enhanced && view !== 'settings';
         field('filters').hidden = !enhanced;
         field('history-title').textContent = 'History' + (count ? ' · latest ' + Math.min(10, history.length) + ' of ' + count : ' · empty');
         field('history-title').hidden = enhanced;
@@ -1443,6 +1558,7 @@
             queueRetryPending = (refreshAfterAction || queueHasActiveWork() || queueRetryPending) && queueRetryAttempt < QUEUE_RETRY_DELAYS.length;
             if (queueRetryPending) queueRetryAttempt++;
             queueLastSnapshot = null;
+            field('loader-settings').hidden = false; // Release checks also work while the helper sleeps.
             browseEpoch++; browseKey = '';
             field('wake').hidden = !loaderConfig.getHelperToken();
             field('online').textContent = '';
@@ -1677,6 +1793,10 @@
               <div data-history-jobs></div>
             </details>
             <div data-pages hidden><button data-previous>Previous</button><span data-page></span><button data-next>Next</button></div>
+            <details data-loader-settings><summary>Loader settings</summary>
+              <small data-versions></small><small data-installed-loader role="status"></small>
+              <button type="button" data-check-loader>Check loader now</button><small data-loader-status role="status"></small>
+            </details>
             <div data-settings>
             <details><summary>Add a list of links</summary><label>One Beatport URL per line<textarea data-links rows="4"></textarea></label><button type="button" data-add>Queue list</button><small data-batch-result role="status"></small></details>
             <details data-account><summary>Beatport account</summary>
@@ -1696,6 +1816,7 @@
               <button data-connect disabled hidden>Venus · not checked</button><button data-pause hidden>Pause after current job</button></div>
           </section>`;
         pairingStatus(loaderConfig.getHelperToken() ? 'saved' : 'missing');
+        bindLoaderSettings();
         field('account-save').addEventListener('click', saveBeatportAccount);
         field('account').addEventListener('toggle', () => { if (!field('account').open) clearAccountFields(); });
         // Only credential inputs submit on Enter. Keep native summary toggling

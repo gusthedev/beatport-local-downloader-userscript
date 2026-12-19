@@ -4,7 +4,7 @@ This repository contains the public browser side of a local Beatport download qu
 
 ## On-demand macOS activation
 
-Core **2.1.4** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
+Core **2.1.5** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
 
 Only explicit actions use the activation socket at `127.0.0.1:17855`. Page-load discovery, queue polling and confirmed-download synchronization always use `127.0.0.1:17854`, which is available only while the helper runs. Opening Beatport, opening the queue panel, returning to a tab, or background retries cannot start the helper. The helper still exits after three idle minutes; status reads never extend that deadline. No helper process runs at login or remains alive between uses.
 
@@ -20,6 +20,10 @@ The collapsed button always names the destination for **new** requests. The pane
 - **Issues** includes all unresolved failures, even those hidden by clearing history. Retry one job, retry a prepared transfer without re-downloading it, or confirm Retry all. A red failure icon retries the original job after confirmation. Temporary network errors get at most two automatic retries; permission and credential failures do not enter that loop. Reviewing Issues acknowledges the full list, including more than 200 entries. A later failure of the same job alerts again.
 - **History** loads pages on demand. Search by artist, track or release, filter destination and dates, or include cleared entries. These filters stay in History when you switch views and never apply to Queue pages. Clearing hides entries but keeps saved records and audio. **Send to Venus** uses the verified local M4A and keeps the original, without re-downloading or converting. Missing or changed files are rejected; acapellas and tools stay local.
 - **More** holds the list importer, account and pairing controls. Pasted URLs are normalized and deduplicated by media ID. The summary separates new jobs, retries, existing items and invalid lines. Invalid lines stay in the input for correction.
+
+**More → Loader settings** shows the loader running in this tab (including a private installer’s build suffix) and the active core. With an older or sleeping helper, open **Loader settings** directly in Downloads. Opening settings checks GitHub’s public `loader-version.txt` at most once an hour per installation. **Check loader now** bypasses the hour in the same tab. A failed check keeps the last known release. There is no background release polling, helper wake, automatic installation, or forced reload.
+
+**Available** means GitHub has a newer release; use Tampermonkey’s normal update command. **Installed · Reload** means this installation has actually reported a newer loader. For example, open another Beatport tab after a native update; an older tab running core 2.1.5 or later can then show the notice. Only the version and installation timestamp are shared for local installation detection. The anonymous request uses a fixed public URL, sends no page, pairing, or account data, and never executes the response. Cached startup still works offline.
 
 The updated helper advertises these capabilities. Older helpers retain the basic queue and recent history. A clock marks queued work; blue indicates activity, amber indicates a pending transfer, and red indicates an issue. **✓ᴸ** means a recorded local-only download. Hover or focus for status and the recorded destination(s).
 
@@ -42,6 +46,10 @@ The shared core turns the collapsed Downloads button red for new, unreviewed fai
 If a status request fails after active work was observed or while refreshing a successful action, the panel retries up to four times with delays of 1.5, 3, 6, and 12 seconds, even when collapsed. A current successful response or a new successful action resets the retry budget. Hidden or suspended pages pause observation and resume pending retries when restored; restoration does not replenish the budget. Ordinary idle observations do not receive these retries, and status checks never wake the helper.
 
 Startup discovery yields to foreground queue polling as soon as polling begins. A delayed startup response or error cannot replace newer jobs, counts, failure alerts, or helper connection status, including after the queue becomes idle or a foreground request fails.
+
+**More → Loader settings** shows the loader running in this tab (including a private installer’s build suffix) and the active core. With an older or sleeping helper, open **Loader settings** directly in Downloads. Opening settings checks GitHub’s public `loader-version.txt` at most once an hour per installation. **Check loader now** bypasses the hour in the same tab. A failed check keeps the last known release. There is no background release polling, helper wake, automatic installation, or forced reload.
+
+**Available** means GitHub has a newer release; use Tampermonkey’s normal update command. **Installed · Reload** means this installation has actually reported a newer loader. For example, open another Beatport tab after a native update; an older tab running core 2.1.5 or later can then show the notice. Only the version and installation timestamp are shared for local installation detection. The anonymous request uses a fixed public URL, sends no page, pairing, or account data, and never executes the response. Cached startup still works offline.
 
 The updated helper stays available for three idle minutes, then exits completely. The panel shows the helper's actual remaining minutes/seconds, with a lightweight status refresh while visible to account for activity in other tabs. Status reads never extend the idle deadline. Work in progress keeps the helper awake. **Start / reconnect** wakes the helper and refreshes status without resuming a paused queue. Use **Resume queue** to unpause. Use **Connect Venus** or **Transfer prepared files** to deliver staged work.
 
@@ -78,7 +86,7 @@ Current versions on `main`:
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
 | Loader (`beatport-local-loader.user.js`) | **1.6.7** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.1.4** | Downloaded, validated, and cached by the loader. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.1.5** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -99,7 +107,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.7** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.4**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.5**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 
@@ -120,6 +128,8 @@ Development requires Node.js `>=26.13.1`. Use the version pinned in `.node-versi
 Run `npm ci` followed by `npm test`. The tests (including jsdom browser fixtures) cover accepted and rejected Beatport URLs, canonicalization, current page rows/player landmarks, cross-browser DOM wrappers, mutation batching, single-page navigation, singleton startup, single-core caching and failed-update recovery, manual cache bypass, loader requirements, direct queue submissions, Hazel wake/pairing files, copy/confirmation behavior, duplicate prevention, and temporary URL cleanup.
 
 Changes to `beatport-local-hazel.user.js` must change its semantic `@version` relative to the PR base or the previous main revision. Keep `CORE_VERSION` equal to `@version`; CI enforces this consistency even when the core is unchanged. CI compares the tested PR merge result with its exact base, or the main push tip with the push's previous revision, fetching only that base at depth one. Dependency-only (including Dependabot), workflow-only, documentation-only, and loader-only changes do not require a core bump. Only bump a loader version when that loader changes.
+
+When changing the loader version, update `loader-version.txt` with the same public three-part version. Tests compare it with the loader header; never include a private installer build.
 
 To run the same check locally with the base and candidate commits available locally (CI uses the PR merge commit as the candidate):
 
