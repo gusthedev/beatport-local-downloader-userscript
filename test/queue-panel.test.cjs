@@ -50,7 +50,7 @@ function sharedStorage(initial = {}) {
     };
 }
 
-function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads = false, deferActions = false} = {}) {
+function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads = false, deferActions = false, script} = {}) {
     const w = page(t, '<main><h1>Track</h1><article><a href="/track/example/123">Example</a></article><button id="player">Play</button></main>',
         'https://www.beatport.com/track/example/123');
     const requests = [], downloads = [], revoked = [];
@@ -71,6 +71,7 @@ function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads 
         request.onload({status:200,responseText:JSON.stringify(queueRead ? snapshot : request.url.endsWith('/downloads') ? downloadRecords : request.url.endsWith('/account') ? {saved:true} : {accepted:true})});
     };
     const storageTab = storage.attach(w);
+    if (script) w.GM_info = {script};
     w.eval(source);
     t.after(storageTab.detach);
     const q = selector => shadow.querySelector(selector);
@@ -1274,6 +1275,102 @@ function queueClock(h) {
         },
     };
 }
+
+const releaseURL = 'https://api.github.com/repos/gusthedev/beatport-local-downloader-userscript/contents/loader-version.txt?ref=main';
+async function releaseTab(t, storage, version, lastModified = 0, identity = {}) {
+    const script = {name:'Beatport Local Download Loader', namespace:'local.beatportdl.hazel.loader', version, lastModified, ...identity};
+    const h = setup(t, storage, {script});
+    const releases = [], original = h.w.GM_xmlhttpRequest;
+    h.w.GM_xmlhttpRequest = r => {
+        if (r.url === releaseURL) { releases.push(r); return {abort() { r.onabort(); }}; }
+        return original(r);
+    };
+    h.setSnapshot({panel_version:2, issues:[]});
+    h.open(); await h.settle();
+    const clock = queueClock(h);
+    const more = () => h.q('[data-view=settings]').click();
+    const manual = () => h.q('[data-check-loader]').click();
+    const message = () => h.q('[data-loader-status]').textContent;
+    const notice = () => h.q('[data-installed-loader]').textContent;
+    return {...h, clock, releases, more, manual, message, notice};
+}
+
+test('Settings distinguishes the active core, private loader build, available release and locally observed update', async t => {
+    const storage = sharedStorage();
+    const tab = await releaseTab(t, storage, '1.6.7.100', 100);
+    assert.equal(tab.releases.length, 0);
+    tab.more(); await tab.clock.tick(100);
+    assert.equal(tab.q('[data-versions]').textContent,
+        'Running loader 1.6.7.100 · Active core ' + source.match(/^\/\/ @version\s+(\S+)/m)[1]);
+    const r = tab.releases[0];
+    assert.equal(r.method, 'GET'); assert.equal(r.url, releaseURL);
+    assert.equal(r.anonymous, true); assert.equal(r.redirect, 'error');
+    assert.deepEqual({...r.headers}, {Accept:'application/vnd.github.raw+json'});
+    for (const key of ['data','cookie','user','password']) assert(!(key in r));
+    r.onload({status:200, responseText:'1.6.10\n'}); await tab.settle();
+    assert.match(tab.message(), /1\.6\.10 available/); assert.equal(tab.notice(), '');
+    const other = await releaseTab(t, storage, '1.6.10', 101);
+    storage.flush({reverse:true});
+    assert.match(tab.notice(), /1\.6\.10 installed\. Reload/);
+    assert.match(tab.q('[data-versions]').textContent, /Running loader 1\.6\.7\.100/);
+    other.more(); assert(!other.clock.delays().includes(100)); // same installation, no second check
+    await releaseTab(t, storage, '1.6.7', 102); // intentional newer installation of an older version
+    storage.flush({reverse:true}); assert.equal(tab.notice(), '');
+    assert(tab.requests.every(r => r.method === 'GET')); assert.equal(tab.downloads.length, 0);
+});
+
+test('overlapping Settings opens share an attempt, manual bypasses the hour, time passing alone never polls', async t => {
+    const storage = sharedStorage();
+    const a = await releaseTab(t, storage, '1.6.7'), b = await releaseTab(t, storage, '1.6.7');
+    let now = 1_800_000_000_000;
+    a.w.Date.now = b.w.Date.now = () => now;
+    a.more(); b.more();
+    await a.clock.tick(100); assert(!b.clock.delays().includes(100));
+    a.releases[0].onload({status:200, responseText:'1.6.7'}); await a.settle(); storage.flush();
+    b.manual(); await b.clock.tick(100); b.releases[0].onerror(); await b.settle(); storage.flush();
+    assert.match(a.message(), /Could not check GitHub.*Last known release: 1.6.7/);
+    now += 3_599_999; a.close(); a.open(); assert(!a.clock.delays().includes(100));
+    now++; assert.equal(a.releases.length, 1); // no hourly timer
+    a.close(); a.open(); await a.clock.tick(100); assert.equal(a.releases.length, 2);
+});
+
+test('closing settings before dispatch cancels the claim; resume reads a private build update without a request', async t => {
+    const storage = sharedStorage(), tab = await releaseTab(t, storage, '1.6.7.12', 10);
+    tab.more(); tab.close(); await tab.clock.tick(100); assert.equal(tab.releases.length, 0);
+    tab.open(); await tab.clock.tick(100); tab.releases[0].onload({status:200,responseText:'1.6.7'}); await tab.settle();
+    assert.equal(tab.notice(), ''); assert.equal(tab.message(), 'Published loader: 1.6.7.');
+    await releaseTab(t, storage, '1.6.7.13', 11);
+    tab.w.dispatchEvent(new tab.w.Event('pageshow')); // remote storage notifications not delivered
+    assert.match(tab.notice(), /1.6.7.13 installed/); assert.equal(tab.releases.length, 1);
+});
+
+test('bad, redirected, oversized and timed-out metadata never becomes an installation or executable code', async t => {
+    const tab = await releaseTab(t, sharedStorage(), '1.6.7');
+    tab.more(); await tab.clock.tick(100);
+    tab.releases[0].onload({status:200,responseText:'1.6.8\r\n'}); await tab.settle();
+    for (const response of [{status:404,responseText:'9.9.9'}, {status:200,finalUrl:'https://example.invalid/',responseText:'9.9.9'},
+        ...['1.2.3.4','01.2.3', '1.2.3 extra', '1.2.3\n\n', '9'.repeat(80), 'window.badRelease = true', null].map(responseText=>({status:200,responseText}))]) {
+        tab.manual(); await tab.clock.tick(100); tab.releases.at(-1).onload(response); await tab.settle();
+        assert.match(tab.message(), /Could not check GitHub.*1\.6\.8/); assert.equal(tab.notice(), '');
+    }
+    tab.manual(); await tab.clock.tick(100); await tab.clock.tick(12000);
+    tab.releases.at(-1).onload({status:200,responseText:'9.9.9'}); await tab.settle();
+    assert.match(tab.message(), /Could not check GitHub.*1\.6\.8/); assert.equal(tab.w.badRelease, undefined);
+});
+
+test('sleeping helper and unavailable GitHub do not block cached settings; another identity cannot check', async t => {
+    const tab = await releaseTab(t, sharedStorage(), '1.6.7');
+    tab.w.GM_xmlhttpRequest = r => { assert.equal(r.method, 'GET'); r.onerror(); };
+    tab.close(); tab.open(); await tab.settle();
+    const details = tab.q('[data-loader-settings]');
+    assert(!details.hidden); details.open = true; details.dispatchEvent(new tab.w.Event('toggle'));
+    await tab.clock.tick(100); assert.match(tab.message(), /Could not check GitHub/);
+    assert.match(tab.q('[data-versions]').textContent,/Running loader 1.6.7/);
+    const foreign = await releaseTab(t, sharedStorage(), '9.0.0', 0, {namespace:'another.script'});
+    foreign.more(); foreign.manual();
+    assert(foreign.q('[data-check-loader]').disabled); assert.equal(foreign.releases.length, 0);
+    assert(!foreign.clock.delays().includes(100));
+});
 
 function failQueueRequests(h, kind = 'network') {
     const respond = h.w.GM_xmlhttpRequest;
