@@ -1319,6 +1319,20 @@ test('Settings distinguishes the active core, private loader build, available re
     assert(tab.requests.every(r => r.method === 'GET')); assert.equal(tab.downloads.length, 0);
 });
 
+test('an undated loader update notifies open tabs but a fresh downgrade clears the reload notice', async t => {
+    const storage = sharedStorage();
+    const old = await releaseTab(t, storage, '1.6.7');
+    old.more();
+    await releaseTab(t, storage, '1.6.8');
+    storage.flush();
+    assert.match(old.notice(), /1\.6\.8 installed/);
+    const restored = await releaseTab(t, storage, '1.6.7');
+    restored.more();
+    storage.flush({reverse:true});
+    assert.equal(restored.notice(), '');
+    assert.equal(old.notice(), '');
+});
+
 test('overlapping Settings opens share an attempt, manual bypasses the hour, time passing alone never polls', async t => {
     const storage = sharedStorage();
     const a = await releaseTab(t, storage, '1.6.7'), b = await releaseTab(t, storage, '1.6.7');
