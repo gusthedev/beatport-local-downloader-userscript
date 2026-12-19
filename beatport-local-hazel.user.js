@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.6
+// @version      2.1.7
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.6';
+    const CORE_VERSION = '2.1.7';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -155,12 +155,14 @@
         const next = new Map();
         for (const job of [...(snapshot.jobs || []), ...(snapshot.issues || [])]) {
             if (!job.media_key || next.has(job.media_key) || ['completed','cancelled'].includes(job.state)) continue;
-            next.set(job.media_key, job.error ? 'failed' : job.state);
+            const state = job.error ? 'failed' : job.state;
+            // Keep the retry target with the displayed icon even if a later read goes offline.
+            next.set(job.media_key, {state, retry:state === 'failed' ? {id:job.id, mode:job.mode, state:job.state} : null});
         }
         const previous = jobStates;
         jobStates = next;
         for (const key of new Set([...previous.keys(), ...next.keys()])) {
-            if (previous.get(key) !== next.get(key)) refreshKey(key);
+            if (previous.get(key)?.state !== next.get(key)?.state) refreshKey(key);
         }
     }
     let downloadSync = null;
@@ -320,7 +322,7 @@
         icon.classList.toggle('tm-beatportdl-local-downloaded', Boolean(downloaded));
         const id = mediaKey(media);
         const flags = destinationFlags(id);
-        const state = jobStates.get(id);
+        const state = jobStates.get(id)?.state;
         const mark = { queued:'◷', downloading:'↓', processing:'⋯', waiting_venus:'⇢', failed:'!' }[state];
         icon.dataset.job = state || '';
         icon.dataset.saved = ['', 'Local only', 'Venus', 'Local and Venus'][flags];
@@ -357,7 +359,7 @@
         if (!iconsByKey.has(id)) {
             const listeners = [];
             if (typeof GM_addValueChangeListener === 'function' && typeof GM_removeValueChangeListener === 'function') {
-                for (const prefix of [SUBMISSION_PREFIX, DOWNLOAD_PREFIX]) {
+                for (const prefix of [SUBMISSION_PREFIX, DOWNLOAD_PREFIX, DEST_PREFIX]) {
                     listeners.push(GM_addValueChangeListener(prefix + id, () => refreshKey(id)));
                 }
             }
@@ -467,14 +469,14 @@
         if (event.shiftKey) return copyMediaUrl(media, icon);
         const id = mediaKey(media);
         const mode = override || (loaderConfig.localOnly ? 'local' : 'library');
-        if (!override && jobStates.get(id) === 'failed') {
-            const issue = queueLastSnapshot?.issues?.find(job => job.media_key === id);
-            if (issue) {
+        const issue = jobStates.get(id)?.retry;
+        if (!override && issue) {
+            if (issue.id && (issue.state === 'failed' || issue.state === 'waiting_venus')) {
                 const route = issue.mode === 'local' ? 'Local only' : 'Venus';
                 const retry = issue.state === 'waiting_venus' ? 'Retry transfer' : 'Retry download';
                 if (window.confirm(retry + ' · ' + route + '?')) panelAction('/retry',{id:issue.id});
-                return;
-            }
+            } else showStatus('Open the queue to check this failed job before retrying.', false);
+            return;
         }
         const downloaded = downloadTime(media);
         const flags = destinationFlags(id);
@@ -599,7 +601,7 @@
         const claim = {queuedAt:now};
         recentJobs.set(key, claim);
         for (const [oldKey, old] of recentJobs) {
-            if (now - old.queuedAt > JOB_DEBOUNCE_MS * 4) recentJobs.delete(oldKey);
+            if (old.settled && now - old.queuedAt > JOB_DEBOUNCE_MS * 4) recentJobs.delete(oldKey);
         }
         return claim;
     }
@@ -629,6 +631,7 @@
         icon._sending = media;
         queueMessage('Sending request…');
         queueAPI('/jobs', { urls: [media.url], mode, ...(force ? {force:true} : {}) }).then(result => {
+            claim.settled = true;
             const outcome = result.outcomes?.[id];
             const target = mode === 'local' ? 'Local only' : 'Venus';
             const message = outcome === 'saved' ? 'Already saved' : outcome === 'pending' ? 'Already queued'
@@ -639,17 +642,21 @@
                 if (result.added !== 0) setFeedback(icon, true);
                 else refreshSubmissionIcon(icon);
             }
-            queueMessage(message);
-            showStatus(message + ' · ' + target);
+            if (recentJobs.get(key) === claim) {
+                queueMessage(message);
+                showStatus(message + ' · ' + target);
+            }
             refreshQueueAfterAction();
         }).catch(error => {
             // Another control can claim the same item after the debounce window.
-            if (recentJobs.get(key) === claim) recentJobs.delete(key);
+            if (recentJobs.get(key) === claim) {
+                recentJobs.delete(key);
+                queueMessage(error.message, true);
+            }
             if (icon._sending === media) {
                 icon._sending = null;
                 setFeedback(icon, false);
             }
-            queueMessage(error.message, true);
         });
     }
 
@@ -1058,7 +1065,7 @@
             if (changes.length) syncQueueErrorsSeen({}, ...changes);
             return;
         }
-        const open = !field('panel').hidden;
+        const open = !field('panel').hidden && !document.hidden && !queuePageHidden;
         const modern = modernQueue(), issues = queueLastSnapshot.issues;
         const historyOpen = !modern && field('history').open;
         const reviewed = Object.create(null), errors = [];
@@ -1083,8 +1090,17 @@
         button.setAttribute('aria-label', button.textContent + ' · ' + button.dataset.destination);
     }
 
-    function pairingStatus(state) {
-        if (!queuePanel) return;
+    let pairingEpoch = 0, requestOrder = 0, lastPairingOrder = 0, lastPairingState = '';
+    function currentPairing(token = loaderConfig.getHelperToken() || '') {
+        const epoch = pairingEpoch;
+        return () => epoch === pairingEpoch && token === (loaderConfig.getHelperToken() || '');
+    }
+
+    function pairingStatus(state, order = ++requestOrder) {
+        if (!queuePanel || order < lastPairingOrder) return;
+        lastPairingOrder = order;
+        lastPairingState = state;
+        if (state !== 'connected') field('online').textContent = '';
         const labels = { connected:'Connected to local helper', saved:'Pairing saved · helper asleep or unavailable',
             missing:'This browser needs one-time setup', rejected:'Pairing needs repair · pair this browser again' };
         field('pairing-status').textContent = labels[state];
@@ -1124,9 +1140,12 @@
         }
     }
 
-    function helperRequest(path, data, isCurrent = () => true, issuesRevision = '') {
-        const updatePairing = state => { if (isCurrent()) pairingStatus(state); };
+    function helperRequest(path, data, isCurrent = () => true, issuesRevision = '', order = ++requestOrder) {
         const token = loaderConfig.getHelperToken() || '';
+        const samePairing = currentPairing(token);
+        const updatePairing = state => { if (isCurrent() && samePairing()) pairingStatus(state, order); };
+        const connectionError = message => new Error(samePairing() && order >= lastPairingOrder ? message
+            : 'Earlier request failed. Pairing or connection status changed; check the queue before trying again.');
         if (!token) {
             updatePairing('missing');
             return Promise.reject(new Error('Click Pair this browser for automatic setup.'));
@@ -1138,15 +1157,21 @@
             ...(data === undefined ? {} : { data: JSON.stringify(data) }), timeout: 6000,
             onload(response) {
                 try {
-                    const value = JSON.parse(response.responseText);
-                    if (response.status === 403 && (!value.code || value.code === 'pairing_required')) updatePairing('rejected');
+                    let value;
+                    try { value = JSON.parse(response.responseText); }
+                    catch (error) { updatePairing('saved'); throw error; }
+                    if (response.status === 403 && (!value.code || value.code === 'pairing_required')) {
+                        updatePairing('rejected');
+                        throw connectionError(value.error || 'Local helper refused pairing.');
+                    }
+                    else if (response.status >= 500) updatePairing('saved');
                     if (response.status >= 400) throw new Error(value.error || 'Local helper refused the request.');
                     updatePairing('connected');
                     resolve(value);
                 } catch (error) { reject(error); }
             },
-            onerror() { updatePairing('saved'); reject(new Error('Helper asleep or unavailable. Use Start / reconnect.')); },
-            ontimeout() { updatePairing('saved'); reject(new Error('Helper did not respond. Accepted jobs stay saved; reconnect to check.')); },
+            onerror() { updatePairing('saved'); reject(connectionError('Helper asleep or unavailable. Use Start / reconnect.')); },
+            ontimeout() { updatePairing('saved'); reject(connectionError('Helper did not respond. Accepted jobs stay saved; reconnect to check.')); },
         }));
     }
 
@@ -1170,10 +1195,11 @@
 
     function wakeQueue() {
         if (queueWaking) return queueWaking;
+        const samePairing = currentPairing();
         queueWaking = (async () => {
             if (!loaderConfig.getHelperToken()) { pairingStatus('missing'); throw new Error('Click Pair this browser for automatic setup.'); }
             try { await helperRequest('/health'); return; } catch (error) {
-                if (/pairing|refused/i.test(error.message)) throw error;
+                if (!samePairing() || /pairing|refused/i.test(error.message)) throw error;
             }
             if (usesLaunchd()) {
                 queueMessage('Starting local helper…');
@@ -1185,6 +1211,7 @@
             queueMessage('Starting local helper through Hazel…');
             for (let attempt = 0; attempt < 15; attempt++) {
                 await new Promise(resolve => window.setTimeout(resolve, 1000));
+                if (!samePairing()) throw new Error('Pairing changed. Check the queue before trying again.');
                 try { await helperRequest('/health'); return; } catch {}
             }
             throw new Error('Hazel did not start the helper. Check its Beatport rule and Downloads folder.');
@@ -1195,7 +1222,9 @@
     async function queueAPI(path, data) {
         // Never silently fall back to a TXT job: a response may have been lost
         // after acceptance. Database dedup makes an explicit retry safe.
+        const samePairing = currentPairing();
         await wakeQueue();
+        if (!samePairing()) throw new Error('Pairing changed. Check the queue before trying again.');
         return helperRequest(path, data);
     }
 
@@ -1208,6 +1237,7 @@
 
     function setQueueOpen(open) {
         if (!queuePanel) return;
+        if (field('panel').hidden === open) navigationEpoch++;
         if (!open) { clearAccountFields(); browseEpoch++; browseKey = ''; }
         field('once').hidden = true;
         field('toggle').hidden = open;
@@ -1229,7 +1259,7 @@
         if (!panelFields.has(name)) panelFields.set(name, queuePanel.querySelector('[data-' + name + ']'));
         return panelFields.get(name);
     }
-    let view = 'queue', browseEpoch = 0, browsePage = 0, browseKey = '', searchTimer;
+    let view = 'queue', navigationEpoch = 0, browseEpoch = 0, browsePage = 0, browseKey = '', searchTimer;
     let pendingIcon = null;
     const modernQueue = () => queueLastSnapshot?.panel_version >= 2;
 
@@ -1311,6 +1341,7 @@
 
     function setView(next) {
         if (!modernQueue() && !field('nav').hidden) { queueMessage('Start the helper to browse your queue.'); return; }
+        navigationEpoch++;
         view = next; browseEpoch++; browseKey = ''; browsePage = 0;
         field('scroll').scrollTop = 0;
         for (const button of queuePanel.querySelectorAll('[data-view]')) {
@@ -1500,7 +1531,6 @@
         field('account-busy').hidden = !snapshot.active;
         queueSleepAt = typeof snapshot.idle_remaining === 'number' ? performance.now() + snapshot.idle_remaining * 1000 : 0;
         updateHelperCountdown();
-        field('wake').hidden = true;
         const connect = field('connect');
         connect.textContent = snapshot.venus ? 'Venus Connected' : modernQueue() ? 'Connect Venus' : 'Venus Disconnected';
         connect.disabled = !!snapshot.venus;
@@ -1530,6 +1560,7 @@
 
     function resumeQueuePolling() {
         if (!queuePanel || document.hidden || queuePageHidden) return;
+        if (!field('panel').hidden) updateQueueAttention();
         // A collapsed queue still observes active work for new failures. An
         // idle collapsed queue must not start a permanent polling loop.
         if (!field('panel').hidden || queueHasActiveWork() || queueRetryPending || queueRefreshPending) pollQueue();
@@ -1542,15 +1573,17 @@
         const refreshAfterAction = queueRefreshPending;
         queueRefreshPending = false;
         // A successful action during this read requires a later snapshot.
-        const isCurrent = () => !queueRefreshPending;
+        const samePairing = currentPairing(), order = ++requestOrder;
+        const isCurrent = () => !queueRefreshPending && samePairing();
         // Polls are single-flight. Once one starts, startup discovery can no
         // longer publish queue or connection state, even if this poll fails.
         queuePollStarted = true;
         try {
             const last = queueLastSnapshot;
             const revision = Array.isArray(last?.issues) && /^[a-f0-9]{64}$/.test(last.issues_revision || '') ? last.issues_revision : '';
-            const snapshot = await helperRequest(modernQueue() ? '/summary' : '/jobs', undefined, isCurrent, revision);
+            const snapshot = await helperRequest(modernQueue() ? '/summary' : '/jobs', undefined, isCurrent, revision, order);
             if (!isCurrent()) return;
+            if (order < lastPairingOrder && lastPairingState !== 'connected') throw new Error('Superseded queue observation.');
             if (revision && snapshot.issues_revision === revision && !snapshot.issues) {
                 snapshot.issues = last.issues;
                 snapshot.retryable_count = last.issues.length;
@@ -1565,10 +1598,12 @@
             // not a stale snapshot. Bound retries so an unavailable helper can rest.
             queueRetryPending = (refreshAfterAction || queueHasActiveWork() || queueRetryPending) && queueRetryAttempt < QUEUE_RETRY_DELAYS.length;
             if (queueRetryPending) queueRetryAttempt++;
+            // A later request already observed the helper. Retry current work as
+            // needed, but do not paint the earlier outage over its connection state.
+            if (order < lastPairingOrder) return;
             queueLastSnapshot = null;
             field('loader-settings').hidden = false; // Release checks also work while the helper sleeps.
             browseEpoch++; browseKey = '';
-            field('wake').hidden = !loaderConfig.getHelperToken();
             field('online').textContent = '';
             field('pause').hidden = field('connect').hidden = field('transfer').hidden = field('venus').hidden = true;
             field('sleep').hidden = true;
@@ -1600,10 +1635,14 @@
     }
 
     async function panelAction(path, data = {}) {
+        const navigation = navigationEpoch;
         try {
             await queueAPI(path, data);
             browseKey = ''; browseEpoch++;
-            if (path === '/send-to-venus') { setView('queue'); showStatus('Transfer queued · original kept'); }
+            if (path === '/send-to-venus') {
+                if (navigation === navigationEpoch && !document.hidden && !queuePageHidden) setView('queue');
+                showStatus('Transfer queued · original kept');
+            }
             await refreshQueueAfterAction();
         }
         catch (error) { queueMessage(error.message, true); }
@@ -1919,7 +1958,8 @@
         field('save').addEventListener('click', () => {
             const token = field('token').value.trim();
             if (!/^[a-f0-9]{64}$/.test(token)) return queueMessage('Enter the 64-character private pairing code.', true);
-            loaderConfig.setHelperToken(token); field('token').value = ''; field('pair').open = false;
+            loaderConfig.setHelperToken(token); pairingEpoch++; browseEpoch++; browseKey = '';
+            field('token').value = ''; field('pair').open = false;
             pairingStatus('saved');
             queueMessage('Paired. Click Start / reconnect.');
         });
@@ -1949,9 +1989,10 @@
         // Discover an already-awake helper without launching anything. This
         // avoids app prompts just because a new Beatport page was opened.
         if (loaderConfig.getHelperToken()) {
-            const isCurrent = () => !queuePollStarted && !queueRefreshPending;
-            helperRequest('/jobs', undefined, isCurrent).then(snapshot => {
-                if (!isCurrent()) return;
+            const samePairing = currentPairing(), order = ++requestOrder;
+            const isCurrent = () => !queuePollStarted && !queueRefreshPending && samePairing();
+            helperRequest('/jobs', undefined, isCurrent, '', order).then(snapshot => {
+                if (!isCurrent() || (order < lastPairingOrder && lastPairingState !== 'connected')) return;
                 renderQueue(snapshot);
                 if (queueHasActiveWork() && !document.hidden && !queuePageHidden) queuePollTimer = window.setTimeout(pollQueue,1500);
             }).catch(() => {});

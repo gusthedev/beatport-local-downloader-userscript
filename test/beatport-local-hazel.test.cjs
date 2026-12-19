@@ -199,7 +199,11 @@ test('separate controls for one release share a 1.5 second debounce', t => {
 });
 
 test('a late failure preserves a newer duplicate-click guard but its own failure permits retry', async t => {
-    const w = linksPage(t, Array(3).fill('/track/example/123'));
+    const w = page(t, '<main>' + '<a href="/track/example/123">Example</a>'.repeat(3) + '</main>');
+    let panel;
+    const attach = w.Element.prototype.attachShadow;
+    w.Element.prototype.attachShadow = function(options) { return panel = attach.call(this, options); };
+    w.eval(source);
     const [first, second, third] = w.document.querySelectorAll('main button');
     const posts = [];
     let now = 1000;
@@ -221,12 +225,14 @@ test('a late failure preserves a newer duplicate-click guard but its own failure
     now++;
     posts[0].onerror();
     await settle();
+    assert.equal(panel.querySelector('[data-message]').textContent, 'Sending request…');
     third.click();
     await settle();
     assert.equal(posts.length, 2, 'the older failure cannot clear the second request’s guard');
 
     posts[1].onerror();
     await settle();
+    assert.match(panel.querySelector('[data-message]').textContent, /Helper asleep or unavailable/);
     third.click();
     await settle();
     assert.equal(posts.length, 3, 'the current failure releases the guard immediately');
