@@ -1,10 +1,12 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
-const vm = require('node:vm');
+const { page, source } = require('../test-support/page.cjs');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'beatport-local-hazel.user.js'), 'utf8');
+function install(t, target) {
+    const w = page(t);
+    w.unsafeWindow = target;
+    w.eval(source);
+}
 
 const safari27 = 'Mozilla/5.0 (Macintosh) AppleWebKit/625 Version/27.0 Safari/625';
 
@@ -32,10 +34,9 @@ function safariPlayerFixture({ active = false } = {}) {
     return { page, player, adapter, Hls, destroyed: () => destroyed };
 }
 
-test('Safari 27 player published after document-start uses standard buffering from its first stream', () => {
-    const { hooks } = createContext();
+test('Safari 27 player published after document-start uses standard buffering from its first stream', t => {
     const f = safariPlayerFixture();
-    hooks.installSafariPlaybackFix(f.page);
+    install(t, f.page);
     f.page.BPPlayer = f.player;
     const replacement = f.player._audioAdapters.HlsAdapter;
     assert.notEqual(replacement, f.adapter);
@@ -45,100 +46,61 @@ test('Safari 27 player published after document-start uses standard buffering fr
     assert.equal(replacement.onError, f.player._onError);
     assert.equal(f.destroyed(), 1);
     f.page.BPPlayer = f.player;
-    hooks.installSafariPlaybackFix(f.page);
+    install(t, f.page);
     assert.equal(f.destroyed(), 1);
     assert.equal(f.page.__beatportSafariPlaybackFix.applied, true);
 });
 
-test('Safari compatibility leaves active playback intact and configures subsequent HLS instances', () => {
-    const { hooks } = createContext();
+test('Safari compatibility leaves active playback intact and configures subsequent HLS instances', t => {
     const f = safariPlayerFixture({ active: true });
     f.page.BPPlayer = f.player;
-    hooks.installSafariPlaybackFix(f.page);
+    install(t, f.page);
     assert.equal(f.player._audioAdapters.HlsAdapter, f.adapter);
     assert.equal(f.destroyed(), 0);
     assert.equal(f.Hls.DefaultConfig.preferManagedMediaSource, false);
 });
 
-test('Safari compatibility does not change Chrome, older Safari, or browsers without standard MediaSource', () => {
-    const { hooks } = createContext();
+test('Safari compatibility does not change Chrome, older Safari, or browsers without standard MediaSource', t => {
     for (const agent of [safari27.replace('27.0', '26.0'), 'Mozilla/5.0 Chrome/153.0 Safari/537.36']) {
         const f = safariPlayerFixture();
         f.page.navigator.userAgent = agent;
-        hooks.installSafariPlaybackFix(f.page);
+        install(t, f.page);
         assert.equal(f.page.__beatportSafariPlaybackFix, undefined);
         assert.equal(Object.getOwnPropertyDescriptor(f.page, 'BPPlayer'), undefined);
         assert.equal(f.Hls.DefaultConfig.preferManagedMediaSource, true);
     }
     const f = safariPlayerFixture();
     delete f.page.MediaSource;
-    hooks.installSafariPlaybackFix(f.page);
+    install(t, f.page);
     assert.equal(f.page.__beatportSafariPlaybackFix, undefined);
 });
 
-test('Safari compatibility preserves existing page-owned accessors and ignores incompatible players', () => {
-    const { hooks } = createContext();
+test('Safari compatibility preserves existing page-owned accessors and ignores incompatible players', t => {
     const f = safariPlayerFixture({ active: true });
     const getter = () => f.player;
     Object.defineProperty(f.page, 'BPPlayer', { get: getter, configurable: false });
-    hooks.installSafariPlaybackFix(f.page);
+    install(t, f.page);
     assert.equal(Object.getOwnPropertyDescriptor(f.page, 'BPPlayer').get, getter);
     const other = safariPlayerFixture();
-    hooks.installSafariPlaybackFix(other.page);
+    install(t, other.page);
     other.page.BPPlayer = {};
     assert.equal(other.page.__beatportSafariPlaybackFix.applied, false);
 });
 
-function classList() {
-    const values = new Set();
-    return {
-        add: (...names) => names.forEach((name) => values.add(name)),
-        contains: (name) => values.has(name),
-        remove: (...names) => names.forEach((name) => values.delete(name)),
-        toggle(name, force) {
-            const enabled = force === undefined ? !values.has(name) : force;
-            if (enabled) values.add(name);
-            else values.delete(name);
-            return enabled;
-        },
-    };
+function linksPage(t, urls) {
+    const w = page(t);
+    const main = w.document.querySelector('main');
+    for (const url of urls) {
+        const a = w.document.createElement('a');
+        a.href = url;
+        a.textContent = 'Example';
+        main.append(a);
+    }
+    w.eval(source);
+    return w;
 }
 
-function createContext({ confirmResult = true } = {}) {
-    const copied = [];
-    const context = {
-        URL,
-        __TM_BEATPORTDL_TEST_MODE__: { skipStart: true },
-        document: {
-            documentElement: { appendChild() {} },
-            createElement: () => ({ classList: classList(), setAttribute() {} }),
-        },
-        location: { href: 'https://www.beatport.com/' },
-        GM_setClipboard(value) { copied.push(value); },
-        confirm: () => confirmResult,
-        clearTimeout() {},
-        setTimeout: () => 1,
-    };
-    context.window = context;
-    vm.createContext(context);
-    vm.runInContext(source, context, { filename: 'beatport-local-hazel.user.js' });
-    return {
-        context,
-        copied,
-        hooks: context.__TM_BEATPORTDL_TEST_HOOKS__,
-    };
-}
-
-function fakeIcon() {
-    return {
-        classList: classList(),
-        disabled: false,
-        textContent: '⇩',
-    };
-}
-
-test('accepts and canonicalizes supported Beatport media URLs', () => {
-    const { hooks } = createContext();
+test('Shift-click copies canonical URLs for every supported Beatport route', t => {
     const cases = [
         ['/track/name/123?utm=x#player', 'track', '123', 'https://www.beatport.com/track/name/123'],
         ['https://beatport.com/release/title/456/', 'release', '456', 'https://www.beatport.com/release/title/456/'],
@@ -150,153 +112,137 @@ test('accepts and canonicalizes supported Beatport media URLs', () => {
         ['http://user:secret@beatport.com:8080/track/title/14', 'track', '14', 'https://www.beatport.com/track/title/14'],
     ];
 
-    for (const [input, type, id, expectedUrl] of cases) {
-        const media = hooks.getBeatportMediaUrl(input);
-        assert.equal(media.type, type);
-        assert.equal(media.id, id);
-        assert.equal(media.url, expectedUrl);
-        assert.equal(media.url.includes('user:'), false);
-        assert.equal(media.url.includes(':8080'), false);
-    }
+    const w = linksPage(t, cases.map(([url]) => url));
+    const copied = [];
+    w.GM_setClipboard = url => copied.push(url);
+    const buttons = w.document.querySelectorAll('main button');
+    assert.equal(buttons.length, cases.length);
+    buttons.forEach((button, i) => {
+        const [, type, id] = cases[i];
+        assert.equal(button.dataset.tmBeatportMediaKey, type + ':' + id);
+        button.dispatchEvent(new w.MouseEvent('click', { shiftKey: true }));
+        assert.equal(button.disabled, true);
+    });
+    assert.deepEqual(copied, cases.map(([, , , url]) => url));
 });
 
-test('rejects unsupported hosts, malformed routes, and subresources', () => {
-    const { hooks } = createContext();
-    for (const value of [
+test('rejects unsupported hosts, malformed routes, and subresources', t => {
+    const w = linksPage(t, [
         '', '#player', '?q=test', 'javascript:alert(1)',
         'https://evil.example/track/name/123',
         'https://www.beatport.com/track/name/not-a-number',
         'https://www.beatport.com/track/name/123/remix',
         'https://www.beatport.com/search?q=track',
-    ]) {
-        assert.equal(hooks.getBeatportMediaUrl(value), null, value);
-    }
+    ]);
+    assert.equal(w.document.querySelector('main button'), null);
 });
 
-test('batches nested roots into one animation-frame flush', () => {
-    const { hooks } = createContext();
+test('nested changes share one frame and each candidate URL is parsed once', async t => {
+    const w = page(t, '<main><article><a href="/track/old/1">Old</a></article></main>');
     const frames = [];
-    const flushes = [];
-    const parent = { isConnected: true, contains: (node) => node === child };
-    const child = { isConnected: true, contains: () => false };
-    const schedule = hooks.createFrameBatcher((roots) => flushes.push(roots), (callback) => {
-        frames.push(callback);
-        return 1;
-    });
-
-    schedule(child);
-    schedule(parent);
-    schedule(child);
+    w.requestAnimationFrame = fn => frames.push(fn);
+    w.eval(source);
+    let parses = 0;
+    w.URL = class extends w.URL {
+        constructor(...args) { super(...args); parses++; }
+    };
+    const link = w.document.querySelector('a');
+    link.href = '/track/new/2';
+    w.document.querySelector('main').append('Other');
+    link.textContent = 'New';
+    await Promise.resolve();
     assert.equal(frames.length, 1);
-    frames[0]();
-    assert.equal(flushes.length, 1);
-    assert.equal(flushes[0].length, 1);
-    assert.equal(flushes[0][0], parent);
+    frames.shift()();
+    assert.equal(parses, 1);
+    assert.equal(link.nextElementSibling.dataset.tmBeatportMediaKey, 'track:2');
 });
 
-test('history wrapper reconciles only when SPA navigation changes the URL', () => {
-    const { context, hooks } = createContext();
-    let reconciliations = 0;
-    const fakeHistory = {
-        pushState(_state, _title, nextUrl) {
-            if (nextUrl) context.location.href = new URL(nextUrl, context.location.href).href;
-            return 'result';
-        },
-    };
-    hooks.wrapHistoryMethod(fakeHistory, 'pushState', () => { reconciliations += 1; });
-
-    assert.equal(fakeHistory.pushState({}, '', null), 'result');
-    assert.equal(reconciliations, 0);
-    fakeHistory.pushState({}, '', '/release/new-name/99');
-    assert.equal(context.location.href, 'https://www.beatport.com/release/new-name/99');
-    assert.equal(reconciliations, 1);
+test('history only schedules a scan when SPA navigation changes the URL', t => {
+    const w = page(t), frames = [];
+    w.requestAnimationFrame = fn => frames.push(fn);
+    w.eval(source);
+    w.history.pushState({}, '', '/');
+    assert.equal(frames.length, 0);
+    w.history.pushState({}, '', '/release/title/99');
+    assert.equal(frames.length, 1);
+    frames.shift()();
+    w.history.replaceState({}, '', '/track/example/42');
+    assert.equal(frames.length, 1);
 });
 
-test('singleton prevents a second initialization in the same page context', () => {
-    const { context, hooks } = createContext();
-    const firstInstance = hooks.instance;
-    vm.runInContext(source, context, { filename: 'beatport-local-hazel-second-evaluation.user.js' });
-    assert.equal(context.__TM_BEATPORTDL_TEST_HOOKS__.instance, firstInstance);
+test('evaluating the core twice keeps the original panel and loader command', t => {
+    const w = linksPage(t, ['/track/test/12']);
+    const key = Symbol.for('tm.beatportdl.local.instance');
+    const first = w[key];
+    w.eval(source);
+    assert.equal(w[key], first);
+    assert.equal(w.document.querySelectorAll('#tm-beatportdl-queue').length, 1);
+    first.showQueue();
+    assert.equal(w.document.querySelectorAll('main button').length, 1);
 });
 
-test('download jobs reject rapid duplicate clicks', () => {
-    const { hooks } = createContext();
-    const media = { type: 'release' };
-    assert.equal(hooks.claimJob({ ...media, id: '322' }, 1000), true);
-    assert.equal(hooks.claimJob({ ...media, id: '322' }, 1200), false);
-    assert.equal(hooks.claimJob({ ...media, id: '322' }, 2500), true);
+test('separate controls for one release share a 1.5 second debounce', t => {
+    const w = linksPage(t, Array(2).fill('/release/example/322'));
+    w.BEATPORTDL_CONFIG.getHelperToken = () => 'a'.repeat(64);
+    w.GM_xmlhttpRequest = () => {}; // Keep the first request in flight.
+    const [first, second] = w.document.querySelectorAll('main button');
+    let now = 1000;
+    w.Date.now = () => now;
+    first.click();
+    assert.equal(first.disabled, true);
+    now = 1200;
+    second.click();
+    assert.equal(second.disabled, false);
+    now = 2500;
+    second.click();
+    assert.equal(second.disabled, true);
 });
 
-test('stale buttons are replaced so an older click handler cannot keep control', () => {
-    const { hooks } = createContext();
-    let removed = false;
-    const staleIcon = {
-        classList: classList(),
-        dataset: { tmBeatportCoreVersion: '1.7.0' },
-        parentElement: null,
-        remove() { removed = true; },
-    };
-    assert.equal(hooks.claimCurrentIcon(staleIcon), null);
-    assert.equal(removed, true);
-
-    const currentIcon = {
-        dataset: { tmBeatportCoreVersion: source.match(/const CORE_VERSION = '([^']+)'/)[1] },
-    };
-    assert.equal(hooks.claimCurrentIcon(currentIcon), currentIcon);
+test('stale buttons are replaced once, including duplicates', async t => {
+    const w = page(t, '<main><a href="/track/test/1">Track</a><button class="tm-beatportdl-local-icon" data-tm-beatport-core-version="1.7.0"></button><button class="tm-beatportdl-local-icon"></button></main>');
+    const old = w.document.querySelector('button');
+    w.eval(source);
+    const current = w.document.querySelector('button');
+    assert.ok(!old.isConnected);
+    assert.equal(w.document.querySelectorAll('main button').length, 1);
+    const link = w.document.querySelector('a');
+    link.textContent = 'New title';
+    await new Promise(resolve => w.requestAnimationFrame(resolve));
+    assert.equal(link.nextElementSibling, current);
+    link.removeAttribute('href');
+    await new Promise(resolve => w.requestAnimationFrame(resolve));
+    assert.equal(current.isConnected, false);
 });
 
-test('recognizes cross-realm anchor wrappers without instanceof checks', () => {
-    const { hooks } = createContext();
-    const anchor = {
-        nodeType: 1,
-        tagName: 'a',
-        querySelectorAll() {},
-    };
-    assert.equal(hooks.isElementNode(anchor), true);
-    assert.equal(hooks.isAnchorNode(anchor), true);
+test('recognizes anchors from a different window', t => {
+    const w = page(t);
+    const anchor = page(t).document.createElement('a');
+    anchor.href = '/track/example/42';
+    anchor.textContent = 'Track';
+    w.document.querySelector('main').append(anchor);
+    w.eval(source);
+    assert.equal(anchor.nextElementSibling.dataset.tmBeatportMediaKey, 'track:42');
 });
 
-test('Shift-click copy and large-catalog confirmation are available', () => {
-    const { copied, hooks } = createContext();
-    const media = {
-        id: '42',
-        type: 'artist',
-        url: 'https://www.beatport.com/artist/example/42',
-    };
-    const icon = fakeIcon();
-    assert.equal(hooks.confirmLargeJob(media), true);
-    assert.equal(hooks.copyMediaUrl(media, icon), true);
-    assert.deepEqual(copied, [media.url]);
-    assert.equal(icon.disabled, true);
-});
-
-test('a large catalog submission can be cancelled', () => {
-    const { hooks } = createContext({ confirmResult: false });
-    assert.equal(hooks.confirmLargeJob({
-        id: '42',
-        type: 'label',
-        url: 'https://www.beatport.com/label/example/42',
-    }), false);
-});
-
-test('chooses one best text link for repeated media within a row', () => {
-    const { hooks } = createContext();
-    const item = { querySelectorAll: () => [shortLink, descriptiveLink] };
-    const makeLink = (text) => ({
-        nodeType: 1,
-        tagName: 'A',
-        textContent: text,
-        getAttribute: () => '/track/example/42',
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        closest(selector) {
-            if (selector === '[data-testid="marquee-pseudo"]') return null;
-            return selector.includes('main') ? { nodeType: 1 } : item;
-        },
+for (const [kind, accept] of [['artist', true], ['label', false]]) {
+    test('large catalog confirmation: ' + kind, t => {
+        const w = linksPage(t, ['/' + kind + '/example/42']);
+        w.BEATPORTDL_CONFIG.getHelperToken = () => 'a'.repeat(64);
+        const prompts = [], requests = [];
+        w.confirm = message => { prompts.push(message); return accept; };
+        w.GM_xmlhttpRequest = request => requests.push(request);
+        w.document.querySelector('button').click();
+        assert.equal(prompts.length, 1);
+        assert.ok(prompts[0].includes(kind));
+        assert.equal(requests.length, Number(accept));
     });
-    const shortLink = makeLink('Track');
-    const descriptiveLink = makeLink('Track Name (Extended Mix)');
-    const media = hooks.getBeatportMediaUrl('/track/example/42');
-    assert.equal(hooks.preferredMediaLink(shortLink, media), descriptiveLink);
-    assert.equal(hooks.preferredMediaLink(descriptiveLink, media), descriptiveLink);
+}
+
+test('repeated links get one button on the best text within each row', t => {
+    const row = '<article><a href="/track/test/1">Short</a><a href="/track/test/1">Track Name (Extended Mix)</a></article>';
+    const w = page(t, '<main>' + row + row + '</main>');
+    w.eval(source);
+    const buttons = w.document.querySelectorAll('article button');
+    assert.equal(buttons.length, 2);
+    for (const button of buttons) assert.equal(button.previousElementSibling.textContent, 'Track Name (Extended Mix)');
 });

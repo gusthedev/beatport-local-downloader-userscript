@@ -1,27 +1,19 @@
-const { JSDOM } = require('jsdom');
+const { page, source } = require('../test-support/page.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '..', 'beatport-local-hazel.user.js'), 'utf8');
 function setup(t, storage = new Map(), {
  html = '<main><h1>Track</h1><article><a href="/track/test/123">Track title</a><a href="/track/test/123">Short</a></article></main><div id="clock">0</div>',
- url = 'https://www.beatport.com/track/test/123',
+ url = 'https://www.beatport.com/track/test/123', now,
 } = {}) {
- const dom = new JSDOM(html, {url,runScripts:'outside-only',pretendToBeVisual:true});
- const w = dom.window, frames=[], listeners=new Map(); let sequence=0, local=false, modeListener, storageScans=0;
- w.Range.prototype.getClientRects=()=>[];
+ const w=page(t, html, url), frames=[], listeners=new Map(); let sequence=0, storageScans=0;
+ if (now !== undefined) w.Date.now=()=>now;
  w.requestAnimationFrame=fn => {frames.push(fn);return frames.length;};
  w.GM_getValue=(k,d)=>storage.has(k)?storage.get(k):d;
  w.GM_setValue=(k,v)=>{storage.set(k,v);for(const {key,fn} of listeners.values()) if(key===k)fn(k,null,v,true);};
  w.GM_listValues=()=>{storageScans++;return [...storage.keys()];}; w.GM_deleteValue=k=>storage.delete(k);
  w.GM_addValueChangeListener=(key,fn)=>{listeners.set(++sequence,{key,fn});return sequence;};w.GM_removeValueChangeListener=id=>listeners.delete(id);
- w.GM_xmlhttpRequest=()=>{throw new Error('DOM fixture must not contact the helper');};
- w.BEATPORTDL_CONFIG={helperEnabled:true,getHelperToken:()=>'',setHelperToken(){},get localOnly(){return local;},setLocalOnly(v){local=v;modeListener?.();},onModeChange(fn){modeListener=fn;}};
- w.__TM_BEATPORTDL_TEST_MODE__={}; w.eval(source);
- const hooks=w.__TM_BEATPORTDL_TEST_HOOKS__;
- t.after(()=>{hooks.instance.observer.disconnect();w.close();});
- return {w,hooks,listeners,storage,get storageScans(){return storageScans;}, async settle(){for(let i=0;i<12;i++){await Promise.resolve();frames.splice(0).forEach(fn=>fn());}assert.equal(frames.length,0);}};
+ w.eval(source);
+ return {w,listeners,storage,get storageScans(){return storageScans;}, async settle(){for(let i=0;i<12;i++){await Promise.resolve();frames.splice(0).forEach(fn=>fn());}assert.equal(frames.length,0);}};
 }
 
 function assertDownloadLabels(button, description, name) {
@@ -139,29 +131,31 @@ test('submission state survives navigation and receives cross-tab updates; expir
  const h=setup(t);await h.settle();const key='beatport.submitted.v1.track:123';
  h.w.GM_setValue(key,Date.now());
  assert.equal(h.w.document.querySelector('article button').textContent,'↻');
- assert.ok(h.hooks.submissionTime({type:'track',id:'123'}));
  const second=setup(t,h.storage);await second.settle();assert.equal(second.w.document.querySelector('article button').textContent,'↻');
- h.storage.set(key,Date.now()-90*86400000-1);h.storage.set('beatport.submissionCleanup.v1',0);h.hooks.pruneSubmissionStorage();h.w.dispatchEvent(new h.w.Event('focus'));
+ h.storage.set(key,Date.now()-90*86400000-1);h.storage.set('beatport.submissionCleanup.v1',0);
+ setup(t,h.storage);h.w.dispatchEvent(new h.w.Event('focus'));
  assert.equal(h.storage.has(key),false);assert.equal(h.w.document.querySelector('article button').textContent,'⇩');
 });
 test('submission markers last exactly ninety days rather than one day',async t=>{
- const h=setup(t);await h.settle();const now=Date.now(),day=86400000,key='beatport.submitted.v1.track:123',media={type:'track',id:'123'};
- for(const age of [day,30*day,90*day-1]){h.storage.set(key,now-age);assert.equal(h.hooks.submissionTime(media,now),now-age);}
- h.storage.set(key,now-90*day);assert.equal(h.hooks.submissionTime(media,now),0);
- h.storage.set(key,now+1);assert.equal(h.hooks.submissionTime(media,now),0);
+ const now=Date.now(),day=86400000,h=setup(t,new Map(),{now});
+ const button=h.w.document.querySelector('article button');
+ for(const age of [day,30*day,90*day-1,90*day,-1]){
+  h.w.GM_setValue('beatport.submitted.v1.track:123',now-age);
+  assert.equal(button.textContent,age>=0 && age<90*day ? '↻' : '⇩',String(age));
+ }
 });
 test('marker cleanup is shared across page loads and runs no more than once a day',async t=>{
  const h=setup(t);await h.settle();const day=86400000,last=h.storage.get('beatport.submissionCleanup.v1');
  assert.equal(h.storageScans,1);
  h.storage.set('beatport.submitted.v1.track:999',last-91*day);
  h.storage.set('beatportLoader.helperToken.v1','private-fixture');
- h.hooks.pruneSubmissionStorage(last+day-1);assert.equal(h.storageScans,1);
- assert.equal(h.hooks.submissionTime({type:'track',id:'999'},last+day-1),0);
- const second=setup(t,h.storage);await second.settle();assert.equal(second.storageScans,0);
- h.hooks.pruneSubmissionStorage(last+day);assert.equal(h.storageScans,2);
+ const second=setup(t,h.storage,{now:last+day-1,html:'<main><a href="/track/old/999">Old</a></main>'});
+ assert.equal(second.storageScans,0);
+ assert.equal(second.w.document.querySelector('main button').textContent,'⇩');
+ assert.equal(setup(t,h.storage,{now:last+day}).storageScans,1);
  assert.equal(h.storage.has('beatport.submitted.v1.track:999'),false);
  assert.equal(h.storage.get('beatportLoader.helperToken.v1'),'private-fixture');
- h.hooks.pruneSubmissionStorage(last+day+1);assert.equal(h.storageScans,2);
+ assert.equal(setup(t,h.storage,{now:last+day+1}).storageScans,0);
 });
 test('cleanup recovers when a clock change leaves its last-run timestamp in the future',async t=>{
  const now=Date.now(),storage=new Map([['beatport.submissionCleanup.v1',now+86400000],['beatport.submitted.v1.track:999',now+86400000]]);
@@ -177,18 +171,18 @@ test('only the queue panel owns the download destination control',async t=>{
 });
 test('obsolete or incomplete loaders fail clearly before adding controls or job files',t=>{
  for(const config of [{},{helperEnabled:false},{helperEnabled:true}]) {
-  const dom=new JSDOM('<main><a href="/track/test/123">Track</a></main>',{url:'https://www.beatport.com/',runScripts:'outside-only'});
-  t.after(()=>dom.window.close());
-  dom.window.BEATPORTDL_CONFIG=config;
-  assert.throws(()=>dom.window.eval(source),/requires loader 1\.6\.3 or newer/);
-  assert.equal(dom.window.document.querySelector('button'),null);
-  assert.equal(dom.window[Symbol.for('tm.beatportdl.local.instance')],undefined,'loader can recover to its cached working core');
+  const w=page(t,'<main><a href="/track/test/123">Track</a></main>');
+  w.BEATPORTDL_CONFIG=config;
+  assert.throws(()=>w.eval(source),/requires loader 1\.6\.3 or newer/);
+  assert.equal(w.document.querySelector('button'),null);
+  assert.equal(w[Symbol.for('tm.beatportdl.local.instance')],undefined,'loader can recover to its cached working core');
  }
 });
 test('unrelated player changes do not reconcile the title control',async t=>{
- const h=setup(t);await h.settle();let headingQueries=0;const q=h.w.document.querySelector.bind(h.w.document);
- h.w.document.querySelector=s=>{if(s.includes('h1'))headingQueries++;return q(s);};
- q('#clock').firstChild.data='1';await h.settle();assert.equal(headingQueries,0);
+ const h=setup(t);await h.settle();let headingQueries=0;const doc=h.w.document;
+ const query=doc.querySelectorAll.bind(doc);
+ doc.querySelectorAll=s=>{if(s.includes('h1'))headingQueries++;return query(s);};
+ doc.querySelector('#clock').firstChild.data='1';await h.settle();assert.equal(headingQueries,0);
 });
 
 // Current shared rows and stable player landmarks, with arbitrary hash suffixes.

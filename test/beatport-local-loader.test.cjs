@@ -8,10 +8,7 @@ const loaderSource = fs.readFileSync(
     path.join(__dirname, '..', 'beatport-local-loader.user.js'),
     'utf8',
 );
-const realCoreSource = fs.readFileSync(
-    path.join(__dirname, '..', 'beatport-local-hazel.user.js'),
-    'utf8',
-);
+const { page, source: realCoreSource } = require('../test-support/page.cjs');
 const SHARED_SCRIPT_URL = 'https://api.github.com/repos/gusthedev/beatport-local-downloader-userscript/contents/beatport-local-hazel.user.js?ref=main';
 
 const STORAGE = {
@@ -43,38 +40,36 @@ function installerSource(seed) {
 }
 
 function runLoader({ storageValues = {}, storage = new Map(Object.entries(storageValues)),
-    response = null, requestFailure = '', seed = '', version } = {}) {
+    response = null, requestFailure = '', seed = '', version, browser } = {}) {
     const requests = [];
     const menus = new Map();
     const alerts = [];
     const listeners = new Map();
     let syntaxChecks = 0;
-    const context = {
+    const context = browser || {
         Function: function (source) { syntaxChecks++; return new Function(source); },
-        Date,
-        URL,
-        __TM_BEATPORTDL_TEST_MODE__: { skipStart: true },
         console: { error() {}, info() {}, warn() {} },
-        location: { href: 'https://www.beatport.com/' },
-        requestAnimationFrame() { return 1; },
-        window: { alert: (message) => alerts.push(String(message)) },
+        window: { alert: message => alerts.push(String(message)) },
+    };
+    Object.assign(context, {
         GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) : fallback,
         GM_setValue: (key, value) => storage.set(key, value),
         GM_deleteValue: (key) => storage.delete(key),
         GM_addValueChangeListener: (key, fn) => listeners.set(key, fn),
         GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
-        GM_setClipboard() {},
         GM_xmlhttpRequest(request) {
             requests.push(request);
             if (requestFailure === 'network') request.onerror(new Error('offline'));
             else if (requestFailure === 'timeout') request.ontimeout();
             else if (response && requests.length === 1) request.onload(response);
         },
-    };
-    context.globalThis = context;
+    });
     if (version) context.GM_info = {script:{version}};
-    vm.runInNewContext(seed ? installerSource(seed) : loaderSource,
-        context, { filename: 'beatport-local-loader.user.js' });
+    const script = seed ? installerSource(seed) : loaderSource;
+    if (browser) {
+        delete browser.BEATPORTDL_CONFIG;
+        browser.eval(script);
+    } else vm.runInNewContext(script, context, { filename: 'beatport-local-loader.user.js' });
     return { alerts, context, menus, requests, storage, listeners, syntaxChecks: () => syntaxChecks };
 }
 
@@ -165,32 +160,18 @@ test('public or malformed seeds preserve pairing, its build marker and the cache
 });
 
 test('the real panel saves a repair across private and public reloads without activating the helper', async t => {
-    const { JSDOM } = require('jsdom');
     const seed = 'a'.repeat(64), repair = 'b'.repeat(64);
     const storage = new Map([
         [STORAGE.source, realCoreSource], [STORAGE.lastAttempt, Date.now()],
         ['beatportLoader.wakeTransport.v1', 'launchd'],
     ]);
-    async function open(source, version, expected) {
-        const {window:w} = new JSDOM('<main></main>', {
-            url:'https://www.beatport.com/', runScripts:'outside-only', pretendToBeVisual:true,
-        });
-        t.after(() => w.close());
+    async function open(seed, version, expected) {
+        const w = page(t);
         let panel;
         const attach = w.Element.prototype.attachShadow;
         w.Element.prototype.attachShadow = function (options) { return panel = attach.call(this, options); };
-        w.GM_info = {script:{version}};
-        w.GM_getValue = (key, fallback) => storage.has(key) ? storage.get(key) : fallback;
-        w.GM_setValue = (key, value) => storage.set(key, value);
-        w.GM_deleteValue = key => storage.delete(key);
-        w.GM_listValues = () => [...storage.keys()];
-        w.GM_registerMenuCommand = () => {};
-        const requests = [];
-        w.GM_xmlhttpRequest = request => {
-            requests.push(request);
-            request.onload({status:403, responseText:'{"code":"pairing_required"}'});
-        };
-        w.eval(source);
+        const {requests} = runLoader({ browser:w, storage, seed, version,
+            response:{status:403, responseText:'{"code":"pairing_required"}'} });
         await Promise.resolve();
         assert.equal(requests.length, 1);
         assert.equal(requests[0].method, 'GET');
@@ -198,30 +179,31 @@ test('the real panel saves a repair across private and public reloads without ac
         assert.equal(requests[0].headers.Authorization, 'Bearer ' + expected);
         return {panel, requests};
     }
-    const privateLoader = installerSource(seed);
-    const {panel, requests} = await open(privateLoader, '1.6.5.101', seed);
+    const {panel, requests} = await open(seed, '1.6.5.101', seed);
     const field = panel.querySelector('[data-token]');
     field.value = '  ' + repair + '  ';
     panel.querySelector('[data-save]').click();
     assert.equal(field.value, '');
     assert.equal(storage.get(STORAGE.token), repair);
     assert.equal(requests.length, 1, 'saving must not wake or contact the helper');
-    await open(privateLoader, '1.6.5.101', repair);
-    await open(loaderSource, '1.6.6', repair);
+    await open(seed, '1.6.5.101', repair);
+    await open('', '1.6.6', repair);
 });
 
-test('cold first install fetches current-branch raw source, caches, and starts the core once', () => {
-    const source = core('1.6.0');
+test('cold install fetches the public core, caches it and starts one working panel', t => {
+    const browser = page(t, '<main><a href="/track/test/123">Track</a></main>');
     const harness = runLoader({
+        browser,
         response: {
             status: 200,
-            responseText: source,
+            responseText: realCoreSource,
             responseHeaders: 'etag: "core-160"\r\n',
         },
     });
 
-    assert.deepEqual(Array.from(harness.context.__beatportCoreRuns), ['1.6.0']);
-    assert.equal(harness.storage.get(STORAGE.source), source);
+    assert.equal(browser.document.querySelectorAll('#tm-beatportdl-queue').length, 1);
+    assert.equal(browser.document.querySelector('main button').dataset.tmBeatportMediaKey, 'track:123');
+    assert.equal(harness.storage.get(STORAGE.source), realCoreSource);
     assert.equal(harness.storage.get(STORAGE.etag), '"core-160"');
     assert.equal(harness.requests.length, 1);
     assert.equal(harness.requests[0].url, SHARED_SCRIPT_URL);
@@ -230,20 +212,6 @@ test('cold first install fetches current-branch raw source, caches, and starts t
     assert.equal(harness.requests[0].headers['X-GitHub-Api-Version'], '2022-11-28');
     assert.equal(harness.requests[0].headers['If-None-Match'], undefined);
     assert.equal(harness.requests[0].headers['Cache-Control'], undefined);
-});
-
-test('cold first install can validate and start the real published-core candidate', () => {
-    const harness = runLoader({
-        response: {
-            status: 200,
-            responseText: realCoreSource,
-            responseHeaders: 'etag: "real-core"\r\n',
-        },
-    });
-
-    assert.equal(typeof harness.context.__TM_BEATPORTDL_TEST_HOOKS__.getBeatportMediaUrl, 'function');
-    assert.equal(harness.storage.get(STORAGE.source), realCoreSource);
-    assert.equal(harness.requests.length, 1);
 });
 
 test('one offline cache starts once and retires the old copy without changing settings', () => {

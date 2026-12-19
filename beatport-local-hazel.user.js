@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.3
+// @version      2.1.4
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,8 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.3';
-    const TEST_CONFIG = globalThis.__TM_BEATPORTDL_TEST_MODE__;
+    const CORE_VERSION = '2.1.4';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -120,26 +119,17 @@
     const SUBMISSION_TTL = SUBMISSION_DAYS * 24 * 60 * 60 * 1000;
     const SUBMISSION_CLEANUP_KEY = 'beatport.submissionCleanup.v1';
     const SUBMISSION_CLEANUP_INTERVAL = 24 * 60 * 60 * 1000;
-    let lastSubmissionCleanup = 0;
     const submissionMemory = new Map();
-    const watchedSubmissions = new Map();
     let titleDirty = true;
     const JOB_DEBOUNCE_MS = 1500;
     const FEEDBACK_MS = 2500;
     const OBJECT_URL_LIFETIME_MS = 10000;
-    const supportedPageTypes = new Set(['track', 'release', 'playlist', 'chart', 'label', 'artist']);
-    const instance = {
-        activeHeading: null,
-        activeTitleIcon: null,
-        activeTitleParent: null,
-        confirmedLargeJobs: new Set(),
-        feedbackTimers: new WeakMap(),
-        objectUrlTimers: new Map(),
-        recentJobs: new Map(),
-        resizeObserver: null,
-        statusTimer: 0,
-        titlePositionFrame: 0,
-    };
+    const confirmedLargeJobs = new Set();
+    const feedbackTimers = new WeakMap();
+    const objectUrlTimers = new Map();
+    const recentJobs = new Map();
+    let activeHeading, activeTitleIcon, activeTitleParent, resizeObserver;
+    let statusTimer = 0, titlePositionFrame = 0;
 
     const requestFrame = typeof requestAnimationFrame === 'function'
         ? requestAnimationFrame.bind(globalThis)
@@ -150,19 +140,15 @@
     }
 
     function isElementNode(value) {
-        return Boolean(value) && value.nodeType === 1
-            && typeof value.querySelectorAll === 'function';
-    }
-
-    function isAnchorNode(value) {
-        return isElementNode(value) && String(value.tagName || '').toUpperCase() === 'A';
+        return value?.nodeType === 1;
     }
 
     function getBeatportMediaUrl(value) {
         try {
-            if (typeof value !== 'string' || !value.trim() || /^[#?]/.test(value.trim())) return null;
-
-            const url = new URL(value.trim(), location.href);
+            if (typeof value !== 'string') return null;
+            const href = value.trim();
+            if (!href || /^[#?]/.test(href)) return null;
+            const url = new URL(href, location.href);
             const hostname = url.hostname.toLowerCase();
             const publicMatch = url.pathname.match(/^\/(track|release|playlist|chart|label|artist)\/[^/]+\/(\d+)\/?$/);
             const libraryPlaylistMatch = url.pathname.match(/^\/library\/playlists\/(\d+)\/?$/);
@@ -193,9 +179,7 @@
     }
 
     function getEligibleMedia(link) {
-        if (!isAnchorNode(link)) return null;
-        if (link.closest(MARQUEE_COPY_SELECTOR)) return null;
-        if (!link.closest('main') && !link.closest(PLAYER_SELECTOR)) return null;
+        if (link.closest(MARQUEE_COPY_SELECTOR) || !link.closest(`main, ${PLAYER_SELECTOR}`)) return null;
         return getBeatportMediaUrl(link.getAttribute('href'));
     }
 
@@ -210,41 +194,8 @@
 
     function isOwnedNode(node) {
         const element = isElementNode(node) ? node : node?.parentElement;
-        return Boolean(element?.matches?.(`[${OWNED_ATTRIBUTE}]`) || element?.closest?.(`[${OWNED_ATTRIBUTE}]`));
+        return Boolean(element?.closest(`[${OWNED_ATTRIBUTE}]`));
     }
-
-    function elementsMatching(root, selector) {
-        if (!root) return [];
-        const matches = isElementNode(root) && root.matches(selector) ? [root] : [];
-        if (root.querySelectorAll) matches.push(...root.querySelectorAll(selector));
-        return matches;
-    }
-
-    function pruneRoots(values) {
-        const roots = Array.from(new Set(values)).filter((root) => root && root.isConnected !== false);
-        return roots.filter((root, index) => !roots.some((candidate, candidateIndex) => (
-            candidateIndex !== index && candidate !== root && candidate.contains?.(root)
-        )));
-    }
-
-    function createFrameBatcher(flush, scheduleFrame = requestFrame) {
-        const roots = new Set();
-        let frame = 0;
-
-        const run = () => {
-            frame = 0;
-            const nextRoots = pruneRoots(roots);
-            roots.clear();
-            flush(nextRoots);
-        };
-
-        return (root) => {
-            if (root) roots.add(root);
-            if (!frame) frame = scheduleFrame(run);
-        };
-    }
-
-    function submissionKey(media) { return SUBMISSION_PREFIX + mediaKey(media); }
 
     function downloadTime(media) {
         if (!media) return 0;
@@ -303,15 +254,14 @@
             });
     }
 
-    function submissionTime(media, now = Date.now()) {
-        if (!media) return 0;
-        const key = submissionKey(media);
-        const raw = typeof GM_getValue === 'function' ? GM_getValue(key, 0) : submissionMemory.get(key);
-        const value = Number(raw) || 0;
+    function submissionTime(media) {
+        const now = Date.now();
+        const id = mediaKey(media);
+        const value = Number(typeof GM_getValue === 'function' ? GM_getValue(SUBMISSION_PREFIX + id, 0) : submissionMemory.get(id));
         return value > 0 && now - value >= 0 && now - value < SUBMISSION_TTL ? value : 0;
     }
 
-    function refreshSubmissionIcon(icon) {
+    function refreshSubmissionIcon(icon, text) {
         const media = icon._tmBeatportMedia;
         if (!media) return;
         const when = submissionTime(media);
@@ -324,13 +274,13 @@
         const mark = { queued:'◷', downloading:'↓', processing:'⋯', waiting_venus:'⇢', failed:'!' }[state];
         icon.dataset.job = state || '';
         icon.dataset.saved = ['', 'Local only', 'Venus', 'Local and Venus'][flags];
-        if (!instance.feedbackTimers.has(icon) && !icon._sending) {
+        if (!feedbackTimers.has(icon) && !icon._sending) {
             icon.disabled = false;
             icon.textContent = mark || (downloaded ? (flags === 1 ? '✓ᴸ' : '✓') : when ? '↻' : '⇩');
         }
         // Link and page-title controls both follow the text they describe.
         // Keep that context here so submission refreshes cannot overwrite it.
-        const name = mediaText(icon.previousElementSibling) || media.id;
+        const name = text || mediaText(icon.previousElementSibling) || media.id;
         const description = media.type === 'artist' || media.type === 'label' ? `${media.type} catalog`
             : media.type === 'release' ? 'full release' : media.type;
         const download = `${description} ${name} for local FLAC download`;
@@ -343,58 +293,51 @@
     }
 
     function refreshSubmissionIcons() {
-        document.querySelectorAll?.(`.${ICON_CLASS}`).forEach(refreshSubmissionIcon);
+        for (const id of iconsByKey.keys()) refreshKey(id);
     }
 
     function refreshKey(id) {
-        for (const icon of iconsByKey.get(id) || []) {
+        for (const icon of iconsByKey.get(id)?.icons || []) {
             if (icon.isConnected && mediaKey(icon._tmBeatportMedia) === id) refreshSubmissionIcon(icon);
         }
     }
 
     function watchSubmission(media, icon) {
         const id = mediaKey(media);
-        if (!iconsByKey.has(id)) iconsByKey.set(id, new Set());
-        iconsByKey.get(id).add(icon);
-        if (typeof GM_addValueChangeListener !== 'function'
-            || typeof GM_removeValueChangeListener !== 'function') return;
-        for (const key of [submissionKey(media), DOWNLOAD_PREFIX + mediaKey(media)]) {
-            if (!watchedSubmissions.has(key)) watchedSubmissions.set(key, GM_addValueChangeListener(key, () => refreshKey(id)));
+        if (!iconsByKey.has(id)) {
+            const listeners = [];
+            if (typeof GM_addValueChangeListener === 'function' && typeof GM_removeValueChangeListener === 'function') {
+                for (const prefix of [SUBMISSION_PREFIX, DOWNLOAD_PREFIX]) {
+                    listeners.push(GM_addValueChangeListener(prefix + id, () => refreshKey(id)));
+                }
+            }
+            iconsByKey.set(id, { icons: new Set(), listeners });
         }
+        iconsByKey.get(id).icons.add(icon);
     }
 
     function pruneSubmissionListeners() {
-        for (const [id, icons] of iconsByKey) {
+        for (const [id, { icons, listeners }] of iconsByKey) {
             for (const icon of icons) if (!icon.isConnected || mediaKey(icon._tmBeatportMedia) !== id) icons.delete(icon);
-            if (!icons.size) iconsByKey.delete(id);
-        }
-        const visible = new Set();
-        for (const id of iconsByKey.keys()) {
-            visible.add(SUBMISSION_PREFIX + id);
-            visible.add(DOWNLOAD_PREFIX + id);
-        }
-        for (const [key, listener] of watchedSubmissions) {
-            if (!visible.has(key)) {
-                GM_removeValueChangeListener(listener);
-                watchedSubmissions.delete(key);
-            }
-        }
-        for (const [key, when] of submissionMemory) {
-            if (Date.now() - when >= SUBMISSION_TTL || !visible.has(key)) submissionMemory.delete(key);
+            if (icons.size) continue;
+            for (const listener of listeners) GM_removeValueChangeListener(listener);
+            iconsByKey.delete(id);
+            submissionMemory.delete(id);
         }
     }
 
-    function recordSubmission(media, now = Date.now()) {
-        const key = submissionKey(media);
-        if (typeof GM_setValue !== 'function') submissionMemory.set(key, now);
-        if (typeof GM_setValue === 'function') GM_setValue(key, now);
-        refreshKey(mediaKey(media));
+    function recordSubmission(media) {
+        const id = mediaKey(media);
+        if (typeof GM_setValue === 'function') GM_setValue(SUBMISSION_PREFIX + id, Date.now());
+        else submissionMemory.set(id, Date.now());
+        refreshKey(id);
     }
 
-    function pruneSubmissionStorage(now = Date.now()) {
+    function pruneSubmissionStorage() {
+        const now = Date.now();
         if (typeof GM_listValues !== 'function' || typeof GM_deleteValue !== 'function'
             || typeof GM_getValue !== 'function') return;
-        const last = Number(GM_getValue(SUBMISSION_CLEANUP_KEY, lastSubmissionCleanup)) || 0;
+        const last = Number(GM_getValue(SUBMISSION_CLEANUP_KEY, 0)) || 0;
         if (last > 0 && now >= last && now - last < SUBMISSION_CLEANUP_INTERVAL) return;
         for (const key of GM_listValues()) {
             if (!key.startsWith(SUBMISSION_PREFIX)) continue;
@@ -403,20 +346,15 @@
         }
         // Share the cleanup timestamp across tabs; visible markers still check
         // their own exact expiry without enumerating all stored entries.
-        lastSubmissionCleanup = now;
         if (typeof GM_setValue === 'function') GM_setValue(SUBMISSION_CLEANUP_KEY, now);
     }
 
     function clearFeedback(icon, reset = false) {
-        const timer = instance.feedbackTimers.get(icon);
+        const timer = feedbackTimers.get(icon);
         if (timer) window.clearTimeout(timer);
-        instance.feedbackTimers.delete(icon);
-        if (reset) {
-            icon.disabled = false;
-            icon.textContent = '⇩';
-            icon.classList.remove('tm-beatportdl-local-queued', 'tm-beatportdl-local-error');
-            refreshSubmissionIcon(icon);
-        }
+        feedbackTimers.delete(icon);
+        icon.classList.remove('tm-beatportdl-local-queued', 'tm-beatportdl-local-error');
+        if (reset) refreshSubmissionIcon(icon);
     }
 
     function setFeedback(icon, success) {
@@ -426,7 +364,7 @@
         icon.classList.toggle('tm-beatportdl-local-queued', success);
         icon.classList.toggle('tm-beatportdl-local-error', !success);
         const timer = window.setTimeout(() => clearFeedback(icon, true), FEEDBACK_MS);
-        instance.feedbackTimers.set(icon, timer);
+        feedbackTimers.set(icon, timer);
     }
 
     function showStatus(message, success = true) {
@@ -439,65 +377,64 @@
             status.setAttribute('aria-live', 'polite');
             document.documentElement.appendChild(status);
         }
-        if (instance.statusTimer) window.clearTimeout(instance.statusTimer);
+        if (statusTimer) window.clearTimeout(statusTimer);
         status.classList.toggle('tm-beatportdl-status-error', !success);
         status.textContent = message;
         status.hidden = false;
-        instance.statusTimer = window.setTimeout(() => {
+        statusTimer = window.setTimeout(() => {
             status.hidden = true;
-            instance.statusTimer = 0;
+            statusTimer = 0;
         }, FEEDBACK_MS * 2);
     }
 
     function confirmLargeJob(media) {
         if (!['artist', 'label'].includes(media?.type) || loaderConfig.confirmLargeJobs === false) return true;
         const key = mediaKey(media);
-        if (instance.confirmedLargeJobs.has(key)) return true;
+        if (confirmedLargeJobs.has(key)) return true;
         const accepted = typeof window.confirm !== 'function' || window.confirm(
             `Queue this entire ${media.type} catalog? This can create a large BeatportDL job.`
         );
-        if (accepted) instance.confirmedLargeJobs.add(key);
+        if (accepted) confirmedLargeJobs.add(key);
         return accepted;
     }
 
     function copyMediaUrl(media, icon) {
-        if (!media?.url) return false;
         try {
             if (typeof GM_setClipboard === 'function') GM_setClipboard(media.url, 'text');
             else if (navigator.clipboard?.writeText) navigator.clipboard.writeText(media.url);
-            else return false;
+            else return;
             setFeedback(icon, true);
             showStatus(`Copied ${media.type} URL`);
-            return true;
         } catch {
             setFeedback(icon, false);
             showStatus('Could not copy the Beatport URL', false);
-            return false;
         }
     }
 
-    function handleMediaAction(event, media, icon, override) {
-        if (event?.shiftKey) return copyMediaUrl(media, icon);
+    function handleMediaAction(event, icon, override) {
+        const media = icon._tmBeatportMedia;
+        if (!media?.url) return;
+        if (event.shiftKey) return copyMediaUrl(media, icon);
+        const id = mediaKey(media);
         const mode = override || (loaderConfig.localOnly ? 'local' : 'library');
-        if (!override && jobStates.get(mediaKey(media)) === 'failed') {
-            const issue = queueLastSnapshot?.issues?.find(job => job.media_key === mediaKey(media));
+        if (!override && jobStates.get(id) === 'failed') {
+            const issue = queueLastSnapshot?.issues?.find(job => job.media_key === id);
             if (issue) {
                 const route = issue.mode === 'local' ? 'Local only' : 'Venus';
                 const retry = issue.state === 'waiting_venus' ? 'Retry transfer' : 'Retry download';
                 if (window.confirm(retry + ' · ' + route + '?')) panelAction('/retry',{id:issue.id});
-                return false;
+                return;
             }
         }
         const downloaded = downloadTime(media);
-        const flags = destinationFlags(mediaKey(media));
+        const flags = destinationFlags(id);
         const sameDestination = downloaded && (!flags || flags & (mode === 'local' ? 1 : 2));
-        if (sameDestination && !window.confirm('This item was already downloaded. Download again?')) return false;
-        if (!downloaded && submissionTime(media) && !window.confirm(`This item was submitted in the last ${SUBMISSION_DAYS} days. Submit again?`)) return false;
-        if (!confirmLargeJob(media)) return false;
-        return submitDownloadJob(media, icon, mode, !!sameDestination);
+        if (sameDestination && !window.confirm('This item was already downloaded. Download again?')) return;
+        if (!downloaded && submissionTime(media) && !window.confirm(`This item was submitted in the last ${SUBMISSION_DAYS} days. Submit again?`)) return;
+        if (confirmLargeJob(media)) submitDownloadJob(media, icon, mode, !!sameDestination);
     }
 
-    function createSafariMouseActivation(icon, activate) {
+    function createSafariMouseActivation(icon) {
         let press = null, suppressClick = false;
         const primaryMouse = event => event.isTrusted === true
             && event.pointerType === 'mouse' && event.button === 0 && event.isPrimary !== false;
@@ -526,7 +463,7 @@
                         // Set before activation: confirm() can block until long
                         // after pointerup, so time-based deduplication is unsafe.
                         suppressClick = true;
-                        if (valid) activate(event);
+                        if (valid) handleMediaAction(event, icon);
                     }
                 }
             },
@@ -552,13 +489,13 @@
             }
         });
         const safariMouse = isSafari27(globalThis.navigator?.userAgent || '')
-            ? createSafariMouseActivation(icon, event => handleMediaAction(event, icon._tmBeatportMedia, icon))
+            ? createSafariMouseActivation(icon)
             : null;
         icon.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
             if (safariMouse?.consumeClick(event)) return;
-            handleMediaAction(event, icon._tmBeatportMedia, icon);
+            handleMediaAction(event, icon);
         });
         // Keep native button focus/activation, but do not also play a table row
         // or toggle the player when Enter/Space activates a download control.
@@ -598,37 +535,28 @@
         icon.remove();
         updateLabelParent(parent);
         updateActionMarquee(parent);
-        if (icon === instance.activeTitleIcon) {
-            instance.activeTitleIcon = null;
-            instance.activeHeading = null;
+        if (icon === activeTitleIcon) {
+            activeTitleIcon = null;
+            activeHeading = null;
         }
     }
 
-    function claimCurrentIcon(icon) {
-        if (!icon || icon.dataset?.tmBeatportCoreVersion === CORE_VERSION) return icon;
-        // A different userscript sandbox may have created this DOM node. Reusing
-        // it would also reuse that older core's click listener, so replace it.
-        removeIcon(icon);
-        return null;
-    }
 
-    function claimJob(media, now = Date.now(), mode = '') {
-        const id = mediaKey(media);
-        if (!id) return false;
-        const key = id + ':' + mode;
-        const lastQueued = instance.recentJobs.get(key);
+    function claimJob(key) {
+        const now = Date.now();
+        const lastQueued = recentJobs.get(key);
         if (lastQueued !== undefined && now - lastQueued < JOB_DEBOUNCE_MS) return false;
-        instance.recentJobs.set(key, now);
-        for (const [oldKey, queuedAt] of instance.recentJobs) {
-            if (now - queuedAt > JOB_DEBOUNCE_MS * 4) instance.recentJobs.delete(oldKey);
+        recentJobs.set(key, now);
+        for (const [oldKey, queuedAt] of recentJobs) {
+            if (now - queuedAt > JOB_DEBOUNCE_MS * 4) recentJobs.delete(oldKey);
         }
         return true;
     }
 
     function revokeObjectUrl(objectUrl) {
-        const timer = instance.objectUrlTimers.get(objectUrl);
+        const timer = objectUrlTimers.get(objectUrl);
         if (timer) window.clearTimeout(timer);
-        instance.objectUrlTimers.delete(objectUrl);
+        objectUrlTimers.delete(objectUrl);
         try {
             URL.revokeObjectURL(objectUrl);
         } catch {
@@ -636,131 +564,108 @@
         }
     }
 
-    function scheduleObjectUrlCleanup(objectUrl) {
-        const timer = window.setTimeout(() => revokeObjectUrl(objectUrl), OBJECT_URL_LIFETIME_MS);
-        instance.objectUrlTimers.set(objectUrl, timer);
-    }
-
     function cleanupObjectUrls() {
-        for (const objectUrl of Array.from(instance.objectUrlTimers.keys())) revokeObjectUrl(objectUrl);
+        for (const objectUrl of objectUrlTimers.keys()) revokeObjectUrl(objectUrl);
     }
 
-    function submitDownloadJob(media, icon, mode = loaderConfig.localOnly ? 'local' : 'library', force = false) {
-        if (!media?.url || !icon || icon.disabled || !claimJob(media, Date.now(), mode)) return false;
-        icon.disabled = icon._sending = true;
-        ensureQueuePanel();
+    function submitDownloadJob(media, icon, mode, force) {
+        const id = mediaKey(media);
+        const key = id + ':' + mode;
+        if (icon.disabled || !claimJob(key)) return;
+        icon.disabled = true;
+        icon._sending = media;
         queueMessage('Sending request…');
         queueAPI('/jobs', { urls: [media.url], mode, ...(force ? {force:true} : {}) }).then(result => {
-            icon._sending = false;
-            if (mediaKey(icon._tmBeatportMedia) !== mediaKey(media)) refreshSubmissionIcon(icon);
-            const outcome = result.outcomes?.[mediaKey(media)];
+            const outcome = result.outcomes?.[id];
             const target = mode === 'local' ? 'Local only' : 'Venus';
             const message = outcome === 'saved' ? 'Already saved' : outcome === 'pending' ? 'Already queued'
                 : result.added === 0 ? 'Nothing added' : outcome === 'retried' ? 'Retry queued' : 'Queued';
             if (result.added !== 0) recordSubmission(media);
-            if (mediaKey(icon._tmBeatportMedia) === mediaKey(media)) {
-                if (result.added === 0) refreshSubmissionIcon(icon);
-                else setFeedback(icon, true);
+            if (icon._sending === media) {
+                icon._sending = null;
+                if (result.added !== 0) setFeedback(icon, true);
+                else refreshSubmissionIcon(icon);
             }
             queueMessage(message);
             showStatus(message + ' · ' + target);
             refreshQueueAfterAction();
         }).catch(error => {
-            icon._sending = false;
-            if (mediaKey(icon._tmBeatportMedia) !== mediaKey(media)) refreshSubmissionIcon(icon);
-            instance.recentJobs.delete(mediaKey(media) + ':' + mode);
-            if (mediaKey(icon._tmBeatportMedia) === mediaKey(media)) setFeedback(icon, false);
+            recentJobs.delete(key);
+            if (icon._sending === media) {
+                icon._sending = null;
+                setFeedback(icon, false);
+            }
             queueMessage(error.message, true);
         });
-        return true;
     }
 
-    function adjacentLinkIcons(link) {
-        const icons = [];
-        let sibling = link.nextElementSibling;
-        while (sibling?.classList?.contains(ICON_CLASS) && !sibling.classList.contains(TITLE_ICON_CLASS)) {
-            icons.push(sibling);
-            sibling = sibling.nextElementSibling;
+    function mediaButton(anchor, media, kind, text) {
+        const title = kind === 'page';
+        let icon = anchor.nextElementSibling;
+        if (!icon?.classList.contains(ICON_CLASS) || icon.classList.contains(TITLE_ICON_CLASS) !== title) icon = null;
+        // A stale control would retain another core's click listener.
+        if (icon && icon.dataset.tmBeatportCoreVersion !== CORE_VERSION) {
+            removeIcon(icon);
+            icon = null;
         }
-        return icons;
-    }
-
-    function semanticItem(link) {
-        return link.closest(ROW_SELECTOR);
-    }
-
-    function preferredMediaLink(link, media, rowCache = new Map()) {
-        const item = semanticItem(link);
-        if (!item) return link;
-        if (!rowCache.has(item)) {
-            const bestByMedia = new Map();
-            for (const candidate of item.querySelectorAll('a[href]')) {
-                const candidateMedia = getEligibleMedia(candidate);
-                const text = mediaText(candidate);
-                if (!candidateMedia || !text || candidate.querySelector('img, picture')) continue;
-                const key = mediaKey(candidateMedia);
-                const score = Math.min(text.length, 80) + (candidate.querySelector('h1, h2, h3, h4') ? 200 : 0);
-                if (!bestByMedia.has(key) || score > bestByMedia.get(key).score) {
-                    bestByMedia.set(key, { link: candidate, score });
-                }
-            }
-            rowCache.set(item, bestByMedia);
-        }
-        return rowCache.get(item).get(mediaKey(media))?.link || link;
-    }
-
-    function enhanceLink(link, rowCache) {
-        if (!isAnchorNode(link) || link.classList.contains(ICON_CLASS)) return;
-
-        const media = getEligibleMedia(link);
-        const icons = adjacentLinkIcons(link);
-        const existingIcon = claimCurrentIcon(icons.shift() || null);
-        icons.forEach(removeIcon);
-        const containsArtwork = Boolean(link.querySelector('img, picture'));
-
-        if (!media || !link.textContent.trim() || containsArtwork || preferredMediaLink(link, media, rowCache) !== link) {
-            removeIcon(existingIcon);
-            return;
-        }
-
-        const icon = existingIcon || document.createElement('button');
-        if (!existingIcon) {
-            icon.className = ICON_CLASS;
-            icon.setAttribute(OWNED_ATTRIBUTE, 'link');
+        if (!icon) {
+            icon = document.createElement('button');
+            icon.className = title ? ICON_CLASS + ' ' + TITLE_ICON_CLASS : ICON_CLASS;
+            icon.setAttribute(OWNED_ATTRIBUTE, kind);
             icon.type = 'button';
-            icon.textContent = '⇩';
+            icon.dataset.tmBeatportCoreVersion = CORE_VERSION;
             bindMediaAction(icon);
-            link.insertAdjacentElement('afterend', icon);
+            anchor.insertAdjacentElement('afterend', icon);
         }
-
-        if (icon._tmBeatportMedia && mediaKey(icon._tmBeatportMedia) !== mediaKey(media)) clearFeedback(icon, true);
-        icon.classList.toggle('tm-beatportdl-label-icon', media.type === 'label');
-        icon.dataset.tmBeatportCoreVersion = CORE_VERSION;
-        icon.dataset.tmBeatportMediaKey = mediaKey(media);
+        const id = mediaKey(media);
+        if (icon.dataset.tmBeatportMediaKey !== id) {
+            icon._sending = null;
+            clearFeedback(icon);
+        }
+        icon.dataset.tmBeatportMediaKey = id;
         icon._tmBeatportMedia = media;
-        updateLabelParent(icon.parentElement);
-        updateActionMarquee(icon.parentElement);
         watchSubmission(media, icon);
-        refreshSubmissionIcon(icon);
+        refreshSubmissionIcon(icon, text);
+        return icon;
     }
 
-    function reconcileLinkIcons(root) {
-        for (const icon of elementsMatching(root, `.${ICON_CLASS}:not(.${TITLE_ICON_CLASS})`)) {
-            const link = icon.previousElementSibling;
-            if (!isAnchorNode(link) || adjacentLinkIcons(link)[0] !== icon) {
-                removeIcon(icon);
-                continue;
-            }
+    const LINK_ICON = `.${ICON_CLASS}:not(.${TITLE_ICON_CLASS})`;
+
+    function enhanceBeatportLinks(root = document) {
+        const single = root.matches?.('a');
+        const links = single ? [root] : root.querySelectorAll('a[href]');
+        const stale = new Set(root.querySelectorAll(LINK_ICON));
+        if (single && root.nextElementSibling?.matches(LINK_ICON)) stale.add(root.nextElementSibling);
+
+        // Parse each link once. Pick a winner per media ID within its own row
+        // before touching the DOM, so recycled rows never get duplicate actions.
+        const selected = new Map(), rows = new Map();
+        for (const link of links) {
             const media = getEligibleMedia(link);
-            if (!media || !link.textContent.trim() || link.querySelector('img, picture')) removeIcon(icon);
-            else if (icon.dataset.tmBeatportMediaKey !== mediaKey(media)) enhanceLink(link);
+            if (!media || link.querySelector('img, picture')) continue;
+            const text = mediaText(link);
+            if (!text) continue;
+            const row = link.closest(ROW_SELECTOR);
+            if (row) {
+                if (!rows.has(row)) rows.set(row, new Map());
+                const best = rows.get(row);
+                const id = mediaKey(media);
+                const score = Math.min(text.length, 80) + (link.querySelector('h1, h2, h3, h4') ? 200 : 0);
+                const previous = best.get(id);
+                if (previous && previous.score >= score) continue;
+                if (previous) selected.delete(previous.link);
+                best.set(id, { link, score });
+            }
+            selected.set(link, { media, text });
         }
-    }
-
-    function enhanceBeatportLinks(root = document, rowCache = new Map()) {
-        if (isAnchorNode(root)) enhanceLink(root, rowCache);
-        if (root.querySelectorAll) root.querySelectorAll('a[href]').forEach(link => enhanceLink(link, rowCache));
-        reconcileLinkIcons(root);
+        for (const [link, { media, text }] of selected) {
+            stale.delete(link.nextElementSibling);
+            const icon = mediaButton(link, media, 'link', text);
+            icon.classList.toggle('tm-beatportdl-label-icon', media.type === 'label');
+            updateLabelParent(icon.parentElement);
+            updateActionMarquee(icon.parentElement);
+        }
+        stale.forEach(removeIcon);
     }
 
     function isVisibleHeading(heading) {
@@ -773,47 +678,44 @@
     }
 
     function findPageHeading(media) {
-        if (!supportedPageTypes.has(media?.type)) return null;
+        if (!media) return null;
         const preferredSelector = media.type === 'release'
             ? 'main h1[class*="ReleaseDetailCard-style__Name"]'
             : media.type === 'track'
                 ? 'main h1[class*="TrackDetail"]'
                 : `main h1[class*="${media.type[0].toUpperCase()}${media.type.slice(1)}"]`;
-        const headings = [
-            ...document.querySelectorAll(preferredSelector),
-            ...document.querySelectorAll('main h1'),
-        ];
-        return Array.from(new Set(headings)).find(isVisibleHeading) || null;
+        return [...document.querySelectorAll(preferredSelector)].find(isVisibleHeading)
+            || [...document.querySelectorAll('main h1')].find(isVisibleHeading);
     }
 
     function disconnectTitleResizeObserver() {
-        instance.resizeObserver?.disconnect();
-        instance.resizeObserver = null;
+        resizeObserver?.disconnect();
+        resizeObserver = null;
     }
 
     function removePageActions(except = null) {
         for (const icon of document.querySelectorAll(`.${TITLE_ICON_CLASS}`)) {
             if (icon !== except) removeIcon(icon);
         }
-        if (instance.activeTitleParent && instance.activeTitleParent !== except?.parentElement) {
-            instance.activeTitleParent.classList.remove(TITLE_WRAP_CLASS);
+        if (activeTitleParent && activeTitleParent !== except?.parentElement) {
+            activeTitleParent.classList.remove(TITLE_WRAP_CLASS);
         }
         for (const parent of document.querySelectorAll(`.${TITLE_WRAP_CLASS}`)) {
             if (parent !== except?.parentElement) parent.classList.remove(TITLE_WRAP_CLASS);
         }
         if (!except) {
-            instance.activeHeading = null;
-            instance.activeTitleIcon = null;
-            instance.activeTitleParent = null;
+            activeHeading = null;
+            activeTitleIcon = null;
+            activeTitleParent = null;
             disconnectTitleResizeObserver();
         }
     }
 
     function positionPageTitleIcon() {
-        instance.titlePositionFrame = 0;
-        const heading = instance.activeHeading;
-        const icon = instance.activeTitleIcon;
-        const parent = instance.activeTitleParent;
+        titlePositionFrame = 0;
+        const heading = activeHeading;
+        const icon = activeTitleIcon;
+        const parent = activeTitleParent;
         if (!heading?.isConnected || !icon?.isConnected || !parent?.isConnected) return;
 
         const range = document.createRange();
@@ -829,19 +731,18 @@
 
         icon.style.setProperty('--tm-beatportdl-title-left', `${left}px`);
         icon.style.setProperty('--tm-beatportdl-title-top', `${top}px`);
-        range.detach?.();
     }
 
     function scheduleTitlePosition() {
-        if (!instance.titlePositionFrame) instance.titlePositionFrame = requestFrame(positionPageTitleIcon);
+        if (!titlePositionFrame) titlePositionFrame = requestFrame(positionPageTitleIcon);
     }
 
     function observeTitleSize(heading, parent) {
         disconnectTitleResizeObserver();
         if (typeof ResizeObserver !== 'function') return;
-        instance.resizeObserver = new ResizeObserver(scheduleTitlePosition);
-        instance.resizeObserver.observe(heading);
-        if (parent !== heading) instance.resizeObserver.observe(parent);
+        resizeObserver = new ResizeObserver(scheduleTitlePosition);
+        resizeObserver.observe(heading);
+        if (parent !== heading) resizeObserver.observe(parent);
     }
 
     function reconcilePageAction() {
@@ -849,52 +750,47 @@
         const heading = findPageHeading(media);
         const parent = heading?.parentElement;
 
-        if (!media || !supportedPageTypes.has(media.type) || !heading || !parent) {
+        if (!parent) {
             removePageActions();
             return;
         }
 
-        const candidates = Array.from(document.querySelectorAll(`.${TITLE_ICON_CLASS}`));
-        let icon = claimCurrentIcon(
-            candidates.find((candidate) => candidate.previousElementSibling === heading) || null
-        );
-        if (!icon) {
-            icon = document.createElement('button');
-            icon.className = `${ICON_CLASS} ${TITLE_ICON_CLASS}`;
-            icon.setAttribute(OWNED_ATTRIBUTE, 'page');
-            icon.type = 'button';
-            icon.textContent = '⇩';
-            bindMediaAction(icon);
-            heading.insertAdjacentElement('afterend', icon);
-        }
-
+        const icon = mediaButton(heading, media, 'page');
         removePageActions(icon);
-        const titleChanged = instance.activeHeading !== heading || instance.activeTitleParent !== parent;
-        instance.activeHeading = heading;
-        instance.activeTitleIcon = icon;
-        instance.activeTitleParent = parent;
+        const titleChanged = activeHeading !== heading || activeTitleParent !== parent;
+        activeHeading = heading;
+        activeTitleIcon = icon;
+        activeTitleParent = parent;
         parent.classList.add(TITLE_WRAP_CLASS);
-        if (icon._tmBeatportMedia && mediaKey(icon._tmBeatportMedia) !== mediaKey(media)) clearFeedback(icon, true);
-        icon.dataset.tmBeatportCoreVersion = CORE_VERSION;
-        icon.dataset.tmBeatportMediaKey = mediaKey(media);
-        icon._tmBeatportMedia = media;
-        if (titleChanged || !instance.resizeObserver) observeTitleSize(heading, parent);
-        watchSubmission(media, icon);
-        refreshSubmissionIcon(icon);
+        if (titleChanged || !resizeObserver) observeTitleSize(heading, parent);
         scheduleTitlePosition();
     }
 
-    function flushRoots(roots) {
-        const rowCache = new Map();
-        for (const root of roots) enhanceBeatportLinks(root, rowCache);
-        if (titleDirty || (instance.activeHeading && (!instance.activeHeading.isConnected || !instance.activeTitleIcon?.isConnected))) {
+    let scanFrame = 0;
+    const dirtyRoots = new Set();
+
+    function scheduleScan(root) {
+        if (root) dirtyRoots.add(root);
+        if (!scanFrame) scanFrame = requestFrame(flushRoots);
+    }
+
+    function flushRoots() {
+        scanFrame = 0;
+        // Ancestor lookup avoids comparing every changed row with every other one.
+        roots: for (const root of dirtyRoots) {
+            if (!root.isConnected) continue;
+            for (let parent = root.parentNode; parent; parent = parent.parentNode) {
+                if (dirtyRoots.has(parent)) continue roots;
+            }
+            enhanceBeatportLinks(root);
+        }
+        dirtyRoots.clear();
+        if (titleDirty || (activeHeading && (!activeHeading.isConnected || !activeTitleIcon?.isConnected))) {
             titleDirty = false;
             reconcilePageAction();
         }
         pruneSubmissionListeners();
     }
-
-    const scheduleScan = createFrameBatcher(flushRoots);
 
     function mutationRoot(node) {
         if (node === document) return node;
@@ -908,7 +804,7 @@
     function titleMutation(mutation) {
         const target = isElementNode(mutation.target) ? mutation.target : mutation.target?.parentElement;
         if (isOwnedNode(target)) return false;
-        if (instance.activeHeading?.contains?.(target) || target?.matches?.('main h1')) return true;
+        if (activeHeading?.contains?.(target) || target?.matches?.('main h1')) return true;
         return [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])].some(node =>
             !isOwnedNode(node) && isElementNode(node)
             && (node.matches?.('h1, main') || node.querySelector?.('h1')));
@@ -926,19 +822,6 @@
         }
     }
 
-    function wrapHistoryMethod(historyObject, name, onNavigate) {
-        const original = historyObject?.[name];
-        if (typeof original !== 'function') return null;
-        const wrapped = function (...args) {
-            const before = location.href;
-            const result = Reflect.apply(original, this, args);
-            if (location.href !== before) onNavigate();
-            return result;
-        };
-        historyObject[name] = wrapped;
-        return original;
-    }
-
     function installNavigationHooks() {
         const onNavigate = () => {
             removePageActions();
@@ -946,8 +829,15 @@
             scheduleScan();
         };
         try {
-            wrapHistoryMethod(history, 'pushState', onNavigate);
-            wrapHistoryMethod(history, 'replaceState', onNavigate);
+            for (const name of ['pushState', 'replaceState']) {
+                const original = history[name];
+                history[name] = function (...args) {
+                    const before = location.href;
+                    const result = Reflect.apply(original, this, args);
+                    if (location.href !== before) onNavigate();
+                    return result;
+                };
+            }
         } catch {
             // Beatport navigation still produces DOM mutations and popstate events.
         }
@@ -1043,12 +933,12 @@
     function updateHelperCountdown() {
         window.clearTimeout(queueSleepTimer);
         if (!queuePanel) return;
-        const label = queuePanel.querySelector('[data-sleep]');
+        const label = field('sleep');
         label.hidden = !queueLastSnapshot || !!queueLastSnapshot.active || !queueSleepAt;
         if (label.hidden) { label.textContent = ''; return; }
         const seconds = Math.max(0, Math.ceil((queueSleepAt - performance.now()) / 1000));
         label.textContent = `Helper sleeps in ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
-        if (queuePanel.querySelector('[data-panel]').hidden || document.hidden || queuePageHidden) return;
+        if (field('panel').hidden || document.hidden || queuePageHidden) return;
         if (seconds > 0) queueSleepTimer = window.setTimeout(updateHelperCountdown, 1000);
         else {
             label.textContent = 'Helper is going to sleep.';
@@ -1068,9 +958,12 @@
 
     function mergeQueueErrorsSeen(...records) {
         const merged = Object.create(null);
+        let limit = 200;
         for (const record of records) {
             if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
-            for (const [id, stamp] of Object.entries(record)) {
+            const entries = Object.entries(record);
+            limit = Math.max(limit, entries.length);
+            for (const [id, stamp] of entries) {
                 if (typeof stamp === 'number' && Number.isFinite(stamp) && stamp > 0) {
                     merged[id] = Math.max(merged[id] || 0, stamp);
                 }
@@ -1078,22 +971,22 @@
         }
         // Bound historical churn, but never shrink an entire review (>200)
         // when it propagates to another tab or survives a reload.
-        const limit = Math.max(200, ...records.map(record => record && typeof record === 'object' ? Object.keys(record).length : 0));
-        return Object.fromEntries(Object.entries(merged)
-            .sort((a,b) => b[1]-a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0,limit));
+        const entries = Object.entries(merged);
+        if (entries.length > limit) {
+            entries.sort((a,b) => b[1]-a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+            entries.length = limit;
+        }
+        return Object.fromEntries(entries);
     }
 
-    function syncQueueErrorsSeen(...records) {
+    function syncQueueErrorsSeen(reviewed, ...records) {
         let saved = {};
         try { if (typeof GM_getValue === 'function') saved = GM_getValue(QUEUE_ERROR_SEEN_KEY, {}); } catch {}
-        queueErrorsSeen = mergeQueueErrorsSeen(queueErrorsSeen, saved, ...records);
+        queueErrorsSeen = mergeQueueErrorsSeen(queueErrorsSeen, saved, reviewed, ...records);
         // A newer resolved issue must not displace a still-visible, older one.
-        if (modernQueue() && view === 'issues' && !field('panel').hidden) {
-            for (const job of queueLastSnapshot.issues || []) {
-                const stamp = Number(job.updated);
-                if (stamp >= queueErrorAlertsSince && Number.isFinite(stamp)) {
-                    queueErrorsSeen[job.id] = Math.max(queueErrorsSeen[job.id] || 0, stamp);
-                }
+        if (modernQueue() && view === 'issues') {
+            for (const [id, stamp] of Object.entries(reviewed)) {
+                queueErrorsSeen[id] = Math.max(queueErrorsSeen[id] || 0, stamp);
             }
         }
         const entries = Object.entries(queueErrorsSeen);
@@ -1106,26 +999,31 @@
         }
     }
 
-    function updateQueueAttention() {
-        if (!queuePanel || !queueLastSnapshot) return;
-        const open = !queuePanel.querySelector('[data-panel]').hidden;
-        const historyOpen = queuePanel.querySelector('[data-history]').open;
-        const errors = (queueLastSnapshot.issues || queueLastSnapshot.jobs || []).filter(job =>
-            Number(job.updated) >= queueErrorAlertsSince && (job.state === 'failed' || job.state === 'waiting_venus' && job.error));
-        const reviewed = Object.create(null);
-        for (const job of errors) {
-            const stamp = Number(job.updated) || 1;
-            if (open && (modernQueue() ? view === 'issues' : job.state !== 'failed' || historyOpen)) {
+    function updateQueueAttention(...changes) {
+        if (!queueLastSnapshot) {
+            if (changes.length) syncQueueErrorsSeen({}, ...changes);
+            return;
+        }
+        const open = !field('panel').hidden;
+        const modern = modernQueue(), issues = queueLastSnapshot.issues;
+        const historyOpen = !modern && field('history').open;
+        const reviewed = Object.create(null), errors = [];
+        for (const job of issues || queueLastSnapshot.jobs || []) {
+            const stamp = Number(job.updated);
+            if (!Number.isFinite(stamp) || stamp < queueErrorAlertsSince) continue;
+            if (job.state === 'failed' || (job.state === 'waiting_venus' && job.error)) errors.push(job);
+            else if (!modern || !issues) continue;
+            if (open && (modern ? view === 'issues' : job.state !== 'failed' || historyOpen)) {
                 reviewed[job.id] = Math.max(reviewed[job.id] || 0, stamp);
             }
         }
-        syncQueueErrorsSeen(reviewed);
+        syncQueueErrorsSeen(reviewed, ...changes);
         // A stale snapshot must not regress a newer acknowledgment. A later
         // failure of the same job still needs review when its timestamp advances.
         const unseen = errors.filter(job => !(queueErrorsSeen[job.id] >= (Number(job.updated) || 1))).length;
-        const button = queuePanel.querySelector('[data-toggle]');
+        const button = field('toggle');
         button.classList.toggle('needs-attention', !open && unseen > 0);
-        const current = queueLastSnapshot.current_count ?? (queueLastSnapshot.jobs || []).filter(job => ['queued','downloading','processing','waiting_venus'].includes(job.state)).length;
+        const current = queueLastSnapshot.current_count ?? queueLastSnapshot.current.length;
         button.textContent = unseen ? `Downloads · ${unseen} to check` : 'Downloads' + (current ? ' · ' + current : '');
         button.title = unseen ? 'A download needs attention. Open ' + (modernQueue() ? 'Issues' : 'History') + ' to review.' : 'Open download queue';
         button.setAttribute('aria-label', button.textContent + ' · ' + button.dataset.destination);
@@ -1138,7 +1036,7 @@
         field('pairing-status').textContent = labels[state];
         field('pairing-status').hidden = state === 'connected';
         field('wake').hidden = state !== 'saved';
-        queuePanel.querySelector('[data-auto-pair]').hidden = state === 'connected' || state === 'saved';
+        field('auto-pair').hidden = state === 'connected' || state === 'saved';
     }
 
     function downloadWakeFile(name) {
@@ -1146,25 +1044,27 @@
         const objectURL = URL.createObjectURL(new Blob(['Wake Beatport Queue\n'], { type:'text/plain' }));
         link.href = objectURL; link.download = name; link.style.display = 'none';
         document.documentElement.appendChild(link); link.click(); link.remove();
-        scheduleObjectUrlCleanup(objectURL);
+        const timer = window.setTimeout(() => revokeObjectUrl(objectURL), OBJECT_URL_LIFETIME_MS);
+        objectUrlTimers.set(objectURL, timer);
     }
 
-    function requestBrowserPairing() {
-        if (Date.now() - pairingRequestedAt < 10000) return;
+    async function requestBrowserPairing() {
+        const now = Date.now();
+        if (now - pairingRequestedAt < 10000) return;
         const agent = navigator.userAgent || '';
         const browser = /Chrome\//.test(agent) && !/Edg|OPR/.test(agent) ? 'chrome'
             : /Version\/.*Safari\//.test(agent) ? 'safari' : 'default';
-        if (usesLaunchd()) {
-            pairingRequestedAt = Date.now();
-            requestLaunchd('/pair', { browser }).then(() => {
-                queueMessage('Opening the private installer. Approve Update in Tampermonkey, then reload Beatport. If it says Reinstall or warns about resetting settings, cancel.');
-            }).catch(() => queueMessage('Could not request setup. Run Install Beatport Loader.command from your local BeatportDL folder.', true));
-            return;
-        }
+        const agentWake = usesLaunchd();
         try {
-            downloadWakeFile('beatportdl-wake-pair-' + browser + '-' + Date.now() + '.txt');
-            pairingRequestedAt = Date.now();
-            queueMessage('Opening the private installer through Hazel. Approve Update in Tampermonkey, then reload Beatport. If it says Reinstall or warns about resetting settings, cancel. No code to copy.');
+            if (agentWake) {
+                pairingRequestedAt = now;
+                await requestLaunchd('/pair', { browser });
+            } else {
+                downloadWakeFile('beatportdl-wake-pair-' + browser + '-' + now + '.txt');
+                pairingRequestedAt = now;
+            }
+            queueMessage('Opening the private installer' + (agentWake ? '' : ' through Hazel') +
+                '. Approve Update in Tampermonkey, then reload Beatport. If it says Reinstall or warns about resetting settings, cancel.');
         } catch {
             queueMessage('Could not request setup. Run Install Beatport Loader.command from your local BeatportDL folder.', true);
         }
@@ -1172,7 +1072,7 @@
 
     function helperRequest(path, data, isCurrent = () => true, issuesRevision = '') {
         const updatePairing = state => { if (isCurrent()) pairingStatus(state); };
-        const token = loaderConfig.getHelperToken?.() || '';
+        const token = loaderConfig.getHelperToken() || '';
         if (!token) {
             updatePairing('missing');
             return Promise.reject(new Error('Click Pair this browser for automatic setup.'));
@@ -1197,7 +1097,7 @@
     }
 
     function requestLaunchd(path, data = {}) {
-        const token = loaderConfig.getHelperToken?.() || '';
+        const token = loaderConfig.getHelperToken() || '';
         return new Promise((resolve, reject) => GM_xmlhttpRequest({
             method: 'POST', url: HELPER_WAKE_URL + path,
             headers: { 'Content-Type': 'application/json', 'X-Beatport-Setup': '1', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
@@ -1217,7 +1117,7 @@
     function wakeQueue() {
         if (queueWaking) return queueWaking;
         queueWaking = (async () => {
-            if (!loaderConfig.getHelperToken?.()) { pairingStatus('missing'); throw new Error('Click Pair this browser for automatic setup.'); }
+            if (!loaderConfig.getHelperToken()) { pairingStatus('missing'); throw new Error('Click Pair this browser for automatic setup.'); }
             try { await helperRequest('/health'); return; } catch (error) {
                 if (/pairing|refused/i.test(error.message)) throw error;
             }
@@ -1247,9 +1147,9 @@
 
     function queueMessage(message, error = false) {
         if (!queuePanel) return;
-        queuePanel.querySelector('[data-message]').textContent = message;
-        queuePanel.querySelector('[data-toggle]').textContent = error ? 'Downloads !' : message === 'Queued' ? 'Downloads · queued' : 'Downloads';
-        queuePanel.querySelector('[data-message]').style.color = error ? '#ffb5a8' : '';
+        field('message').textContent = message;
+        field('toggle').textContent = error ? 'Downloads !' : message === 'Queued' ? 'Downloads · queued' : 'Downloads';
+        field('message').style.color = error ? '#ffb5a8' : '';
     }
 
     function setQueueOpen(open) {
@@ -1257,25 +1157,28 @@
         if (!open) { clearAccountFields(); browseEpoch++; browseKey = ''; }
         field('once').hidden = true;
         field('toggle').hidden = open;
-        queuePanel.querySelector('[data-panel]').hidden = !open;
-        queuePanel.querySelector('[data-toggle]').setAttribute('aria-expanded', String(open));
+        field('panel').hidden = !open;
+        field('toggle').setAttribute('aria-expanded', String(open));
         updateQueueAttention();
         updateHelperCountdown();
         if (open) {
             positionQueue();
             if (modernQueue()) field('close').focus({preventScroll:true});
-            if (queueLastSnapshot) drawLists(queueLastSnapshot);
+            if (queueLastSnapshot) drawLists();
             pollQueue();
         }
     }
 
-    const field = name => queuePanel.querySelector('[data-' + name + ']');
+    const panelFields = new Map();
+    function field(name) {
+        if (!panelFields.has(name)) panelFields.set(name, queuePanel.querySelector('[data-' + name + ']'));
+        return panelFields.get(name);
+    }
     let view = 'queue', browseEpoch = 0, browsePage = 0, browseKey = '', searchTimer;
     let pendingIcon = null;
     const modernQueue = () => queueLastSnapshot?.panel_version >= 2;
 
     function showDestinationMenu(icon) {
-        ensureQueuePanel();
         pendingIcon = {icon, key:mediaKey(icon._tmBeatportMedia)};
         const menu = field('once');
         menu.hidden = false;
@@ -1294,7 +1197,7 @@
         }
         field('history').open = view === 'history';
         if (view !== 'settings') clearAccountFields();
-        if (queueLastSnapshot) drawLists(queueLastSnapshot);
+        if (queueLastSnapshot) drawLists();
         updateQueueAttention();
     }
 
@@ -1407,10 +1310,9 @@
         }
     }
 
-    function drawLists(snapshot) {
-        const jobs = snapshot.jobs || [];
-        const current = jobs.filter(job => ['queued','downloading','processing','waiting_venus'].includes(job.state));
-        const history = jobs.filter(job => ['completed','failed','cancelled'].includes(job.state));
+    function drawLists() {
+        const snapshot = queueLastSnapshot;
+        const { current, history } = snapshot;
         const total = snapshot.current_count ?? current.length;
         const count = snapshot.history_count ?? history.length;
         const enhanced = modernQueue();
@@ -1462,7 +1364,13 @@
     }
 
     function renderQueue(snapshot) {
-        queueLastSnapshot = snapshot;
+        // Reuse this partition on view changes, toggles and cross-tab updates.
+        const current = [], history = [];
+        for (const job of snapshot.jobs || []) {
+            if (['queued','downloading','processing','waiting_venus'].includes(job.state)) current.push(job);
+            else if (['completed','failed','cancelled'].includes(job.state)) history.push(job);
+        }
+        queueLastSnapshot = { ...snapshot, current, history };
         syncDownloadedRecords(snapshot.download_revision);
         updateJobIcons(snapshot);
         field('account-save').disabled = !!(accountSaving || snapshot.active);
@@ -1470,13 +1378,11 @@
         queueSleepAt = typeof snapshot.idle_remaining === 'number' ? performance.now() + snapshot.idle_remaining * 1000 : 0;
         updateHelperCountdown();
         field('wake').hidden = true;
-        field('venus').hidden = !!snapshot.venus || (loaderConfig.localOnly && !snapshot.waiting_count);
         const connect = field('connect');
-        connect.textContent = snapshot.venus ? 'Venus Connected' : 'Venus Disconnected';
+        connect.textContent = snapshot.venus ? 'Venus Connected' : modernQueue() ? 'Connect Venus' : 'Venus Disconnected';
         connect.disabled = !!snapshot.venus;
-        connect.hidden = !!snapshot.venus || (loaderConfig.localOnly && !snapshot.waiting_count);
+        field('venus').hidden = connect.hidden = !!snapshot.venus || (loaderConfig.localOnly && !snapshot.waiting_count);
         connect.title = snapshot.venus ? 'Venus is already connected.' : 'Click to connect to Venus.';
-        if (modernQueue() && !snapshot.venus) connect.textContent = 'Connect Venus';
         field('pause').textContent = snapshot.paused ? 'Resume queue' : modernQueue() ? 'Pause after job' : 'Pause after current job';
         field('pause').hidden = !snapshot.paused && !snapshot.active && !snapshot.current_count;
         const note = snapshot.venus && snapshot.note === 'Venus connected' ? '' : snapshot.note;
@@ -1485,13 +1391,13 @@
             : note || (snapshot.active ? 'Working · safe to close this page.' : 'No active work · helper will exit automatically.');
         field('message').style.color = '';
         field('online').textContent = snapshot.venus ? 'Venus connected' : 'Helper online';
-        drawLists(snapshot);
+        drawLists();
         updateQueueAttention();
     }
 
     function queueHasActiveWork() {
         return queueLastSnapshot && (queueLastSnapshot.active ||
-            !queueLastSnapshot.paused && queueLastSnapshot.jobs.some(job => ['queued','downloading','processing'].includes(job.state)));
+            !queueLastSnapshot.paused && queueLastSnapshot.current.some(job => job.state !== 'waiting_venus'));
     }
 
     function suspendQueuePolling() {
@@ -1503,7 +1409,7 @@
         if (!queuePanel || document.hidden || queuePageHidden) return;
         // A collapsed queue still observes active work for new failures. An
         // idle collapsed queue must not start a permanent polling loop.
-        if (!queuePanel.querySelector('[data-panel]').hidden || queueHasActiveWork() || queueRetryPending || queueRefreshPending) pollQueue();
+        if (!field('panel').hidden || queueHasActiveWork() || queueRetryPending || queueRefreshPending) pollQueue();
     }
 
     async function pollQueue() {
@@ -1538,13 +1444,13 @@
             if (queueRetryPending) queueRetryAttempt++;
             queueLastSnapshot = null;
             browseEpoch++; browseKey = '';
-            field('wake').hidden = !loaderConfig.getHelperToken?.();
+            field('wake').hidden = !loaderConfig.getHelperToken();
             field('online').textContent = '';
             field('pause').hidden = field('connect').hidden = field('transfer').hidden = field('venus').hidden = true;
             field('sleep').hidden = true;
             queueSleepAt = 0;
             window.clearTimeout(queueSleepTimer);
-            queuePanel.querySelector('[data-sleep]').textContent = 'Helper asleep or unavailable.';
+            field('sleep').textContent = 'Helper asleep or unavailable.';
             queueMessage(error.message);
         } finally {
             queuePolling = false;
@@ -1555,7 +1461,7 @@
                 queuePollTimer = window.setTimeout(pollQueue, QUEUE_RETRY_DELAYS[queueRetryAttempt - 1]);
             }
             else if (!document.hidden && !queuePageHidden && queueHasActiveWork()) queuePollTimer = window.setTimeout(pollQueue, 1500);
-            else if (queueLastSnapshot?.idle_remaining > 0 && !queuePanel.querySelector('[data-panel]').hidden && !document.hidden && !queuePageHidden) {
+            else if (queueLastSnapshot?.idle_remaining > 0 && !field('panel').hidden && !document.hidden && !queuePageHidden) {
                 // Read the real deadline periodically: another tab may have
                 // extended it. GET never keeps the helper awake.
                 queuePollTimer = window.setTimeout(pollQueue, Math.min(10000, queueLastSnapshot.idle_remaining * 1000 + 250));
@@ -1581,22 +1487,22 @@
 
     function clearAccountFields() {
         if (!queuePanel) return;
-        queuePanel.querySelector('[data-account-username]').value = '';
-        queuePanel.querySelector('[data-account-password]').value = '';
+        field('account-username').value = '';
+        field('account-password').value = '';
     }
 
     async function saveBeatportAccount() {
         if (accountSaving || queueLastSnapshot?.active) return;
-        const userField = queuePanel.querySelector('[data-account-username]');
-        const passField = queuePanel.querySelector('[data-account-password]');
-        const feedback = queuePanel.querySelector('[data-account-result]');
+        const userField = field('account-username');
+        const passField = field('account-password');
+        const feedback = field('account-result');
         let username = userField.value.trim(), password = passField.value;
         if (!username || !password) { feedback.textContent = 'Enter both a username and password.'; return; }
         if (username.length > 256 || password.length > 4096 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(username + password)) {
             feedback.textContent = 'Use single-line credentials within the field limits.'; return;
         }
         accountSaving = true;
-        queuePanel.querySelector('[data-account-save]').disabled = true;
+        field('account-save').disabled = true;
         feedback.textContent = 'Saving to the local downloader…';
         // Never put account credentials in GM storage, URLs, status, or logs.
         // Clear controls immediately; only this in-flight request holds them.
@@ -1611,7 +1517,7 @@
         } finally {
             username = ''; password = '';
             accountSaving = false;
-            queuePanel.querySelector('[data-account-save]').disabled = !!queueLastSnapshot?.active;
+            field('account-save').disabled = !!queueLastSnapshot?.active;
         }
     }
 
@@ -1664,8 +1570,7 @@
         finally { add.disabled = input.disabled = false; }
     }
 
-    function ensureQueuePanel() {
-        if (queuePanel) return;
+    function createQueuePanel() {
         queueHost = document.createElement('div');
         queueHost.id = 'tm-beatportdl-queue';
         queueHost.setAttribute(OWNED_ATTRIBUTE, 'queue');
@@ -1790,54 +1695,54 @@
             <div class="foot"><div><small data-online></small><small data-sleep hidden></small><small data-venus hidden>Home Wi-Fi required</small></div>
               <button data-connect disabled hidden>Venus · not checked</button><button data-pause hidden>Pause after current job</button></div>
           </section>`;
-        const find = selector => queuePanel.querySelector(selector);
-        pairingStatus(loaderConfig.getHelperToken?.() ? 'saved' : 'missing');
-        find('[data-account-save]').addEventListener('click', saveBeatportAccount);
-        find('[data-account]').addEventListener('toggle', () => { if (!find('[data-account]').open) clearAccountFields(); });
+        pairingStatus(loaderConfig.getHelperToken() ? 'saved' : 'missing');
+        field('account-save').addEventListener('click', saveBeatportAccount);
+        field('account').addEventListener('toggle', () => { if (!field('account').open) clearAccountFields(); });
         // Only credential inputs submit on Enter. Keep native summary toggling
         // and Save button keyboard activation (which dispatches a click).
-        for (const selector of ['[data-account-username]', '[data-account-password]']) {
-            find(selector).addEventListener('keydown', event => {
+        for (const name of ['account-username', 'account-password']) {
+            field(name).addEventListener('keydown', event => {
                 if (event.key === 'Enter') { event.preventDefault(); saveBeatportAccount(); }
             });
         }
-        find('[data-history]').addEventListener('toggle', updateQueueAttention);
+        field('history').addEventListener('toggle', () => updateQueueAttention());
         try {
             if (typeof GM_addValueChangeListener === 'function') {
                 GM_addValueChangeListener(QUEUE_ERROR_SEEN_KEY, (_key, oldValue, newValue, remote) => {
                     if (!remote) return; // Our local state already includes this write.
                     // Include the overwritten value and read current storage too:
                     // notifications may arrive after another tab has written again.
-                    syncQueueErrorsSeen(oldValue, newValue);
-                    updateQueueAttention(); // Repaint cached status; never wake/poll the helper.
+                    updateQueueAttention(oldValue, newValue); // Repaint without polling the helper.
                 });
             }
         } catch {}
-        find('[data-retry-failed]').addEventListener('click', () => {
+        field('retry-failed').addEventListener('click', () => {
             const count = queueLastSnapshot?.retryable_count || 0;
             if (count && window.confirm(`Retry ${count} failed job(s), including older failures in saved history? Each keeps its original destination and resumes from its saved stage. Finished files will not be downloaded again.`)) panelAction('/retry-failed');
         });
-        find('[data-auto-pair]').addEventListener('click', requestBrowserPairing);
-        find('[data-repair-pair]').addEventListener('click', requestBrowserPairing);
-        for (const kind of ['completed','failed']) find(`[data-clear-${kind}]`).addEventListener('click', () => {
+        field('auto-pair').addEventListener('click', requestBrowserPairing);
+        field('repair-pair').addEventListener('click', requestBrowserPairing);
+        for (const kind of ['completed','failed']) field(`clear-${kind}`).addEventListener('click', () => {
             if (window.confirm(`Clear ${kind} entries from history? Downloaded files, saved jobs and the retry log will be kept. Unfinished transfers stay visible.`)) panelAction(`/history/clear-${kind}`);
         });
         function displayRoute() {
-            const route = loaderConfig.localOnly ? 'local' : 'library';
-            for (const button of queuePanel.querySelectorAll('[data-route]')) {
+            const local = loaderConfig.localOnly;
+            const route = local ? 'local' : 'library';
+            for (const button of routeButtons) {
                 button.setAttribute('aria-pressed', String(button.dataset.route === route));
             }
-            field('toggle').dataset.destination = loaderConfig.localOnly ? 'Local only' : 'Venus';
+            field('toggle').dataset.destination = local ? 'Local only' : 'Venus';
             if (queueLastSnapshot) {
-                field('venus').hidden = field('connect').hidden = !!queueLastSnapshot.venus || (loaderConfig.localOnly && !queueLastSnapshot.waiting_count);
+                field('venus').hidden = field('connect').hidden = !!queueLastSnapshot.venus || (local && !queueLastSnapshot.waiting_count);
                 updateQueueAttention();
             }
         }
-        for (const button of queuePanel.querySelectorAll('[data-route]')) {
+        const routeButtons = queuePanel.querySelectorAll('[data-route]');
+        for (const button of routeButtons) {
             button.addEventListener('click', () => loaderConfig.setLocalOnly(button.dataset.route === 'local'));
         }
         displayRoute();
-        loaderConfig.onModeChange?.(displayRoute);
+        loaderConfig.onModeChange(displayRoute);
         for (const button of queuePanel.querySelectorAll('[data-view]')) {
             button.addEventListener('click', () => setView(button.dataset.view));
         }
@@ -1847,12 +1752,12 @@
                 const selection = pendingIcon;
                 pendingIcon = null;
                 if (!selection || !selection.icon.isConnected || selection.key !== mediaKey(selection.icon._tmBeatportMedia)) return;
-                handleMediaAction(event, selection.icon._tmBeatportMedia, selection.icon, button.dataset.target);
+                handleMediaAction(event, selection.icon, button.dataset.target);
                 selection.icon.focus({preventScroll:true});
             });
         }
         field('transfer').addEventListener('click', () => panelAction('/connect'));
-        field('waiting').addEventListener('toggle', () => { if (queueLastSnapshot) drawLists(queueLastSnapshot); });
+        field('waiting').addEventListener('toggle', () => { if (queueLastSnapshot) drawLists(); });
         field('filters').addEventListener('input', () => {
             window.clearTimeout(searchTimer);
             browseEpoch++; browseKey = ''; browsePage = 0;
@@ -1871,27 +1776,27 @@
         }
         if (typeof GM_getValue === 'function') movePanel(GM_getValue(sideKey, 'right') === 'left');
         window.addEventListener('resize', positionQueue, {passive:true});
-        find('[data-toggle]').addEventListener('click', () => setQueueOpen(find('[data-panel]').hidden));
-        find('[data-close]').addEventListener('click', () => setQueueOpen(false));
-        find('[data-side]').addEventListener('click', () => {
+        field('toggle').addEventListener('click', () => setQueueOpen(field('panel').hidden));
+        field('close').addEventListener('click', () => setQueueOpen(false));
+        field('side').addEventListener('click', () => {
             const left = queueHost.style.right !== 'auto';
             movePanel(left);
             if (typeof GM_setValue === 'function') GM_setValue(sideKey, left ? 'left' : 'right');
         });
-        find('[data-wake]').addEventListener('click', () => {
-            if (!loaderConfig.getHelperToken?.()) { pairingStatus('missing'); queueMessage('Click Pair this browser for automatic setup.', true); return; }
+        field('wake').addEventListener('click', () => {
+            if (!loaderConfig.getHelperToken()) { pairingStatus('missing'); queueMessage('Click Pair this browser for automatic setup.', true); return; }
             wakeQueue().then(refreshQueueAfterAction).catch(error => queueMessage(error.message, true));
         });
-        find('[data-save]').addEventListener('click', () => {
-            const token = find('[data-token]').value.trim();
+        field('save').addEventListener('click', () => {
+            const token = field('token').value.trim();
             if (!/^[a-f0-9]{64}$/.test(token)) return queueMessage('Enter the 64-character private pairing code.', true);
-            loaderConfig.setHelperToken(token); find('[data-token]').value = ''; find('[data-pair]').open = false;
+            loaderConfig.setHelperToken(token); field('token').value = ''; field('pair').open = false;
             pairingStatus('saved');
             queueMessage('Paired. Click Start / reconnect.');
         });
-        find('[data-pause]').addEventListener('click', () => panelAction(queueLastSnapshot?.paused ? '/resume' : '/pause'));
-        find('[data-connect]').addEventListener('click', () => panelAction('/connect'));
-        find('[data-add]').addEventListener('click', queueBatch);
+        field('pause').addEventListener('click', () => panelAction(queueLastSnapshot?.paused ? '/resume' : '/pause'));
+        field('connect').addEventListener('click', () => panelAction('/connect'));
+        field('add').addEventListener('click', queueBatch);
         // Typing in our controls must not trigger Beatport's keyboard player shortcuts.
         queuePanel.addEventListener('keydown', event => { if (event.key === 'Escape') setQueueOpen(false); event.stopPropagation(); });
         window.addEventListener('pointerdown', event => {
@@ -1912,10 +1817,9 @@
             if (event.persisted) resumeQueuePolling();
         }, { passive: true });
         document.documentElement.appendChild(queueHost);
-        instance.showQueue = () => setQueueOpen(true);
         // Discover an already-awake helper without launching anything. This
         // avoids app prompts just because a new Beatport page was opened.
-        if (loaderConfig.getHelperToken?.()) {
+        if (loaderConfig.getHelperToken()) {
             const isCurrent = () => !queuePollStarted && !queueRefreshPending;
             helperRequest('/jobs', undefined, isCurrent).then(snapshot => {
                 if (!isCurrent()) return;
@@ -1934,7 +1838,7 @@
         }
         addIconStyles();
         pruneSubmissionStorage();
-        ensureQueuePanel();
+        createQueuePanel();
         window.addEventListener('focus', refreshSubmissionIcons);
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) refreshSubmissionIcons();
@@ -1943,15 +1847,13 @@
         reconcilePageAction();
         titleDirty = false;
 
-        const observer = new MutationObserver(handleMutations);
-        observer.observe(document.documentElement, {
+        new MutationObserver(handleMutations).observe(document.documentElement, {
             childList: true,
             subtree: true,
             attributes: true,
             attributeFilter: ['href'],
             characterData: true,
         });
-        instance.observer = observer;
         installNavigationHooks();
         window.addEventListener('resize', scheduleTitlePosition, { passive: true });
         window.addEventListener('pagehide', cleanupObjectUrls, { passive: true });
@@ -1959,21 +1861,8 @@
         document.fonts?.addEventListener?.('loadingdone', scheduleTitlePosition);
     }
 
-    if (TEST_CONFIG) {
-        globalThis.__TM_BEATPORTDL_TEST_HOOKS__ = {
-            createSafariMouseActivation, bindMediaAction, installSafariPlaybackFix,
-            downloadTime, syncDownloadedRecords, submissionTime, recordSubmission, pruneSubmissionStorage,
-            claimJob, cleanupObjectUrls, claimCurrentIcon, createFrameBatcher, submitDownloadJob,
-            confirmLargeJob, copyMediaUrl, getBeatportMediaUrl, isAnchorNode, isElementNode,
-            instance, preferredMediaLink, wrapHistoryMethod,
-        };
-        if (TEST_CONFIG.skipStart) {
-            globalThis[INSTANCE_KEY] = instance;
-            return;
-        }
-    }
     if (document.documentElement) start();
     else document.addEventListener('DOMContentLoaded', start, { once: true });
     // A core that throws during startup must not appear active to the loader.
-    globalThis[INSTANCE_KEY] = instance;
+    globalThis[INSTANCE_KEY] = { showQueue: () => setQueueOpen(true) };
 })();

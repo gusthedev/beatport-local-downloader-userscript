@@ -1,10 +1,7 @@
-const { JSDOM } = require('jsdom');
+const { page, source } = require('../test-support/page.cjs');
 const { once } = require('node:events');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '..', 'beatport-local-hazel.user.js'), 'utf8');
 const SEEN_KEY = 'beatportLoader.queueErrorsSeen.v1';
 const ALERTS_SINCE_KEY = 'beatportLoader.queueErrorAlertsSince.v1';
 
@@ -54,19 +51,17 @@ function sharedStorage(initial = {}) {
 }
 
 function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads = false, deferActions = false} = {}) {
-    const dom = new JSDOM('<main><h1>Track</h1><article><a href="/track/example/123">Example</a></article><button id="player">Play</button></main>',
-        { url:'https://www.beatport.com/track/example/123',runScripts:'outside-only',pretendToBeVisual:true });
-    const w = dom.window, requests = [], downloads = [], revoked = [];
-    let shadow, local = false, modeChange, snapshot = {jobs:[],active:false,paused:false,venus:false};
+    const w = page(t, '<main><h1>Track</h1><article><a href="/track/example/123">Example</a></article><button id="player">Play</button></main>',
+        'https://www.beatport.com/track/example/123');
+    const requests = [], downloads = [], revoked = [];
+    let shadow, snapshot = {jobs:[],active:false,paused:false,venus:false};
     let downloadRecords = {revision:'a'.repeat(64),downloads:[]};
     const attach = w.Element.prototype.attachShadow;
     w.Element.prototype.attachShadow = function(options) { shadow = attach.call(this, options); return shadow; };
-    w.Range.prototype.getClientRects = () => [];
     w.URL.createObjectURL = () => 'blob:fixture';
     w.URL.revokeObjectURL = value => revoked.push(value);
     w.HTMLAnchorElement.prototype.click = function() { downloads.push({href:this.href,download:this.download}); };
-    w.BEATPORTDL_CONFIG = {helperEnabled:true,getHelperToken:()=> 'a'.repeat(64),setHelperToken(){},
-        get localOnly(){return local;},setLocalOnly(value){local=value;modeChange?.();},onModeChange(fn){modeChange=fn;}};
+    w.BEATPORTDL_CONFIG.getHelperToken = () => 'a'.repeat(64);
     w.GM_xmlhttpRequest = request => {
         requests.push(request);
         const queueRead = request.url.endsWith('/jobs') && request.method === 'GET';
@@ -76,10 +71,17 @@ function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads 
         request.onload({status:200,responseText:JSON.stringify(queueRead ? snapshot : request.url.endsWith('/downloads') ? downloadRecords : request.url.endsWith('/account') ? {saved:true} : {accepted:true})});
     };
     const storageTab = storage.attach(w);
-    w.__TM_BEATPORTDL_TEST_MODE__ = {};
     w.eval(source);
-    t.after(()=>{storageTab.detach();w.__TM_BEATPORTDL_TEST_HOOKS__.instance.observer.disconnect();w.close();});
-    return {w,shadow,requests,downloads,revoked,storageTab,setDownloads(value){downloadRecords=value;},setSnapshot(value){snapshot={...snapshot,...value};},async settle(){for(let i=0;i<12;i++)await Promise.resolve();}};
+    t.after(storageTab.detach);
+    const q = selector => shadow.querySelector(selector);
+    return {
+        w, shadow, q, requests, downloads, revoked, storageTab,
+        open: () => q('[data-toggle]').click(),
+        close: () => q('[data-close]').click(),
+        setDownloads(value) { downloadRecords = value; },
+        setSnapshot(value) { snapshot = {...snapshot, ...value}; },
+        async settle() { for (let i=0; i<12; i++) await Promise.resolve(); },
+    };
 }
 
 function enhanced(t,initial={},respond=()=>null,storage=sharedStorage()) {
@@ -93,9 +95,8 @@ function enhanced(t,initial={},respond=()=>null,storage=sharedStorage()) {
         h.requests.push(r);
         r.onload({status:200,responseText:JSON.stringify(reply)});
     };
-    const q=selector=>h.shadow.querySelector(selector);
-    q('[data-toggle]').click();
-    return {...h,q,data};
+    h.open();
+    return {...h,data};
 }
 
 test('a zero-add result is not marked submitted or misreported as queued',async t=>{
@@ -124,7 +125,7 @@ test('compact queue keeps keyboard focus, lists archived issues, and loads histo
     assert.equal(h.requests.filter(r=>r.url.endsWith('/browse')).length,0);
     h.q('[data-view=history]').click();await h.settle();
     assert.equal(h.requests.filter(r=>r.url.endsWith('/browse')).length,1);
-    h.q('[data-close]').click();
+    h.close();
     assert(!h.q('[data-toggle]').classList.contains('needs-attention'));
     assert.equal(h.q('[data-toggle]').dataset.destination,'Venus');
 });
@@ -167,7 +168,8 @@ test('verified destinations survive sleep and change without erasing the checkma
     assert.equal(offline.w.document.querySelector('article button').textContent,'✓ᴸ');
     assert.equal(h.w.document.querySelector('article button').dataset.saved,'Local only');
     revision=revisionB;
-    h.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords(revisionB);await h.settle();
+    h.data.download_revision=revisionB;
+    h.close(); h.open(); await h.settle();
     assert.equal(h.w.document.querySelector('article button').dataset.saved,'Local and Venus');
     assert.equal(h.w.document.querySelector('article button').textContent,'✓');
 });
@@ -289,10 +291,10 @@ test('a legacy helper still shows a large Queue and recent History without brows
         {id:'one', title:'Current', state:'queued', mode:'library'},
         {id:'old', title:'Previous', state:'completed', mode:'local'}
     ]});
-    h.shadow.querySelector('[data-toggle]').click(); await h.settle();
-    assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Showing 1 of 61 current jobs/);
-    assert.match(h.shadow.querySelector('[data-history-jobs]').textContent, /Previous/);
-    assert.equal(h.shadow.querySelector('[data-filters]').hidden, true);
+    h.open(); await h.settle();
+    assert.match(h.q('[data-jobs]').textContent, /Showing 1 of 61 current jobs/);
+    assert.match(h.q('[data-history-jobs]').textContent, /Previous/);
+    assert.equal(h.q('[data-filters]').hidden, true);
     assertQueueReadsOnly(h);
 });
 
@@ -333,7 +335,7 @@ test('revision-aware compact polling keeps issues until the helper reports a cha
     h.q('[data-view=issues]').click();
     for(const count of [1,0]){
         changed=!count;
-        h.q('[data-close]').click();h.q('[data-toggle]').click();await h.settle();
+        h.close();h.open();await h.settle();
         assert.equal(h.q('[data-issues]').children.length,count);
         assert.equal(h.q('[data-retry-failed]').hidden,!count);
     }
@@ -369,16 +371,16 @@ test('confirmed downloads backfill cleared history and survive sleeping helper a
     const storage=sharedStorage(),h=setup(t,storage),revision='b'.repeat(64),stamp=Date.now()-180*86400000;
     h.setDownloads({revision,downloads:[['track:123',stamp],['track:456',stamp]]});
     h.setSnapshot({download_revision:revision,jobs:[],history_count:0,history_cleared:true});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    h.open();await h.settle();
     const icon=h.w.document.querySelector('article button');
     assert.equal(icon.textContent,'✓');assert.match(icon.title,/Downloaded/);
     assert.equal(storage.get('beatport.downloaded.v1.track:123'),stamp);
     assert.equal(h.requests.filter(r=>r.url.endsWith('/downloads')).length,1);
-    h.shadow.querySelector('[data-close]').click();h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    h.close();h.open();await h.settle();
     assert.equal(h.requests.filter(r=>r.url.endsWith('/downloads')).length,1,'unchanged revision needs no second record fetch');
     assert.equal(icon.textContent,'✓');
     const offline=setup(t,storage);offline.w.GM_xmlhttpRequest=request=>request.onerror();
-    offline.shadow.querySelector('[data-toggle]').click();await offline.settle();
+    offline.open();await offline.settle();
     assert.equal(offline.w.document.querySelector('article button').textContent,'✓');
     let prompt='';offline.w.confirm=message=>{prompt=message;return false;};
     offline.w.document.querySelector('article button').click();assert.match(prompt,/already downloaded/);
@@ -388,10 +390,10 @@ test('confirmed downloads backfill cleared history and survive sleeping helper a
 test('download cache learns list downloads and merges separate browser tabs without losing marks', async t => {
     const storage=sharedStorage(),a=setup(t,storage),b=setup(t,storage),stamp=Date.now();
     a.setDownloads({revision:'a'.repeat(64),downloads:[['track:123',stamp]]});
-    a.setSnapshot({download_revision:'a'.repeat(64)});a.shadow.querySelector('[data-toggle]').click();await a.settle();storage.flush();
+    a.setSnapshot({download_revision:'a'.repeat(64)});a.open();await a.settle();storage.flush();
     assert.equal(b.w.document.querySelector('article button').textContent,'✓');
     b.setDownloads({revision:'b'.repeat(64),downloads:[['track:456',stamp]]});
-    b.setSnapshot({download_revision:'b'.repeat(64)});b.shadow.querySelector('[data-toggle]').click();await b.settle();storage.flush();
+    b.setSnapshot({download_revision:'b'.repeat(64)});b.open();await b.settle();storage.flush();
     assert.equal(storage.get('beatport.downloaded.v1.track:123'),stamp);
     assert.equal(storage.get('beatport.downloaded.v1.track:456'),stamp);
     const link=b.w.document.querySelector('article a');link.href='/track/list-item/456';link.textContent='List item';
@@ -399,8 +401,8 @@ test('download cache learns list downloads and merges separate browser tabs with
     assert.equal(link.nextElementSibling.textContent,'✓','later DOM/navigation also uses cached ID records');
 });
 
-for (const succeeds of [true, false]) {
-    test(`a late ${succeeds ? 'accepted' : 'failed'} job cannot change a recycled track button`, async t => {
+for (const succeeds of [true, false]) for (const busy of [true, false]) {
+    test(`a late ${succeeds ? 'accepted' : 'failed'} job cannot change a recycled ${busy ? 'busy' : 'idle'} track button`, async t => {
         const storage=sharedStorage(),h=setup(t,storage,{deferActions:true});
         await h.settle();
         const link=h.w.document.querySelector('article a'),icon=link.nextElementSibling;
@@ -410,36 +412,46 @@ for (const succeeds of [true, false]) {
         link.href='/track/next/456';link.textContent='Next track';
         await new Promise(resolve=>h.w.requestAnimationFrame(resolve));await h.settle();
         assert.equal(icon.disabled,false); assert.equal(icon.textContent,'⇩');
+        if (busy) {
+            icon.click(); await h.settle();
+            assert.equal(actionPosts(h).length,2);
+        }
         request.onload({status:succeeds?200:400,responseText:JSON.stringify(succeeds?{accepted:true}:{error:'Fixture rejection'})});
         await h.settle();
-        assert.equal(icon.disabled,false); assert.equal(icon.textContent,'⇩');
+        h.w.dispatchEvent(new h.w.Event('focus'));
+        assert.equal(icon.disabled,busy); assert.equal(icon.textContent,'⇩');
         assert.equal(icon.dataset.tmBeatportMediaKey,'track:456');
         assert.equal(Boolean(storage.get('beatport.submitted.v1.track:123')),succeeds);
         assert.equal(storage.get('beatport.submitted.v1.track:456'),undefined);
+        if (busy) {
+            actionPosts(h)[1].onload({status:200,responseText:'{"accepted":true}'});
+            await h.settle();
+            assert.ok(storage.get('beatport.submitted.v1.track:456'));
+        }
     });
 }
 
 test('submissions, failures, partial transfers, and malformed records cannot claim completion', async t => {
-    const h=setup(t),stamp=Date.now(),hooks=h.w.__TM_BEATPORTDL_TEST_HOOKS__;
-    hooks.recordSubmission({type:'track',id:'123'});
+    const stamp=Date.now(),storage=sharedStorage({'beatport.submitted.v1.track:123':stamp});
+    const h=setup(t,storage);
     assert.equal(h.w.document.querySelector('article button').textContent,'↻');
     h.setSnapshot({download_revision:'c'.repeat(64),jobs:[failure('old',100)]});
     h.setDownloads({revision:'c'.repeat(64),downloads:[['track:123','123'],['track:123',-1],['__proto__',stamp],['track:456',stamp]]});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    h.open();await h.settle();
     assert.equal(h.w.document.querySelector('article button').textContent,'↻');
-    assert.equal(hooks.downloadTime({type:'track',id:'123'}),0);
-    assert.equal(hooks.downloadTime({type:'track',id:'456'}),stamp);
+    assert.equal(storage.get('beatport.downloaded.v1.track:123'),undefined);
+    assert.equal(storage.get('beatport.downloaded.v1.track:456'),stamp);
 });
 
 test('failed record sync preserves cache and retries on the next existing queue observation', async t => {
     const stamp=Date.now(),storage=sharedStorage({'beatport.downloaded.v1.track:123':stamp}),h=setup(t,storage);
     const original=h.w.GM_xmlhttpRequest;
     h.w.GM_xmlhttpRequest=request=>request.url.endsWith('/downloads')?request.onerror():original(request);
-    h.setSnapshot({download_revision:'d'.repeat(64)});h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    h.setSnapshot({download_revision:'d'.repeat(64)});h.open();await h.settle();
     assert.equal(storage.get('beatport.downloadRevision.v1'),undefined);
     assert.equal(h.w.document.querySelector('article button').textContent,'✓');
     h.w.GM_xmlhttpRequest=original;h.setDownloads({revision:'d'.repeat(64),downloads:[['track:456',stamp]]});
-    h.shadow.querySelector('[data-close]').click();h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    h.close();h.open();await h.settle();
     assert.equal(storage.get('beatport.downloaded.v1.track:456'),stamp);
     assert.equal(storage.get('beatport.downloaded.v1.track:123'),stamp);
 });
@@ -447,6 +459,16 @@ test('failed record sync preserves cache and retries on the next existing queue 
 const DOWNLOAD_REVISION_KEY = 'beatport.downloadRevision.v1';
 const revisionA = 'a'.repeat(64), revisionB = 'b'.repeat(64), revisionC = 'c'.repeat(64), revisionD = 'd'.repeat(64);
 const downloadRequests = h => h.requests.filter(request => request.url.endsWith('/downloads'));
+
+// Observe each revision through the panel while /downloads remains in flight.
+async function observe(h, ...revisions) {
+    for (const download_revision of revisions) {
+        h.setSnapshot({download_revision});
+        h.open();
+        await h.settle();
+        h.close();
+    }
+}
 
 async function respondDownloads(h, index, revision, downloads = []) {
     const request = downloadRequests(h)[index];
@@ -458,9 +480,8 @@ async function respondDownloads(h, index, revision, downloads = []) {
 test('overlapping download revisions sync the latest records without another queue observation', async t => {
     const storage = sharedStorage(), h = setup(t, storage, {deferDownloads:true});
     await h.settle();
-    const sync = h.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords, stamp = Date.now();
-    sync(revisionA);
-    sync(revisionB);
+    const stamp = Date.now();
+    await observe(h, revisionA, revisionB);
     assert.equal(downloadRequests(h).length, 1, 'record requests stay single-flight');
     await respondDownloads(h, 0, revisionA, [['track:456', stamp]]);
     assert.equal(downloadRequests(h).length, 2, 'the newer revision must be drained automatically');
@@ -468,9 +489,9 @@ test('overlapping download revisions sync the latest records without another que
     assert.equal(storage.get(DOWNLOAD_REVISION_KEY), revisionB);
     assert.equal(storage.get('beatport.downloaded.v1.track:456'), stamp);
     assert.equal(h.w.document.querySelector('article button').textContent, '✓');
-    sync(revisionB);
+    await observe(h, revisionB);
     assert.equal(downloadRequests(h).length, 2, 'the cached revision needs no further request');
-    assert.equal(h.requests.filter(request => request.url.endsWith('/jobs')).length, 1);
+    assert.equal(queueReads(h).length, 4, 'only startup and the three requested observations');
     assert.equal(h.downloads.length, 0);
 });
 
@@ -482,11 +503,7 @@ for (const persistent of [true, false]) {
             delete h.w.GM_getValue;
             delete h.w.GM_setValue;
         }
-        const sync = h.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords;
-        sync(revisionA);
-        sync(revisionB);
-        sync(revisionC);
-        sync(revisionC);
+        await observe(h, revisionA, revisionB, revisionC, revisionC);
         await respondDownloads(h, 0, revisionC, [['track:123', Date.now()]]);
         assert.equal(downloadRequests(h).length, 1);
         assert.equal(h.w.document.querySelector('article button').textContent, '✓');
@@ -497,15 +514,12 @@ for (const persistent of [true, false]) {
 test('duplicate or invalid observations do not refetch a successful newer download response', async t => {
     const storage = sharedStorage(), h = setup(t, storage, {deferDownloads:true});
     await h.settle();
-    const sync = h.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords, clock = queueClock(h);
-    sync(revisionA);
-    sync(revisionA);
-    sync('invalid');
-    sync(undefined);
+    const clock = queueClock(h);
+    await observe(h, revisionA, revisionA, 'invalid', undefined);
     await respondDownloads(h, 0, revisionB);
     assert.equal(storage.get(DOWNLOAD_REVISION_KEY), revisionB);
     assert.equal(downloadRequests(h).length, 1, 'revisions are opaque hashes, not a target to poll until equal');
-    sync(revisionB);
+    await observe(h, revisionB);
     assert.equal(downloadRequests(h).length, 1);
     assert.deepEqual(clock.delays(), []);
 });
@@ -513,22 +527,17 @@ test('duplicate or invalid observations do not refetch a successful newer downlo
 test('repeated download revision changes coalesce to the latest observation on each read', async t => {
     const storage = sharedStorage(), h = setup(t, storage, {deferDownloads:true});
     await h.settle();
-    const sync = h.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords, clock = queueClock(h), stamp = Date.now();
-    sync(revisionA);
-    sync(revisionB);
-    sync(revisionC);
-    sync('malformed');
+    const clock = queueClock(h), stamp = Date.now();
+    await observe(h, revisionA, revisionB, revisionC, 'malformed');
     assert.equal(downloadRequests(h).length, 1);
     await respondDownloads(h, 0, revisionA, [['track:123', stamp]]);
     assert.equal(downloadRequests(h).length, 2);
-    sync(revisionC);
-    sync(revisionD);
-    sync(revisionD);
+    await observe(h, revisionC, revisionD, revisionD);
     assert.equal(downloadRequests(h).length, 2);
     await respondDownloads(h, 1, revisionC, [['track:123', stamp - 100], ['track:456', stamp]]);
     assert.equal(downloadRequests(h).length, 3);
     await respondDownloads(h, 2, revisionD, [['track:789', stamp]]);
-    sync(revisionD);
+    await observe(h, revisionD);
     assert.equal(downloadRequests(h).length, 3);
     assert.equal(storage.get(DOWNLOAD_REVISION_KEY), revisionD);
     for (const id of ['123', '456', '789']) assert.equal(storage.get('beatport.downloaded.v1.track:' + id), stamp);
@@ -542,9 +551,9 @@ test('the final idle queue revision drains after active polling stops', async t 
     await h.settle();
     const clock = queueClock(h), stamp = Date.now();
     h.setSnapshot({active:true, download_revision:revisionA, jobs:[{id:'work', state:'downloading'}]});
-    h.shadow.querySelector('[data-toggle]').click();
+    h.open();
     await h.settle();
-    h.shadow.querySelector('[data-close]').click();
+    h.close();
     assert.deepEqual(clock.delays(), [1500]);
     h.setSnapshot({active:false, idle_remaining:0, download_revision:revisionB, jobs:[]});
     await clock.tick(1500);
@@ -565,8 +574,8 @@ for (const startupFirst of [true, false]) {
     test(`out-of-order startup revision ${startupFirst ? 'before' : 'after'} foreground records cannot schedule stale sync`, async t => {
         const storage = sharedStorage(), h = setup(t, storage, {deferJobs:true, deferDownloads:true});
         const clock = queueClock(h);
-        h.shadow.querySelector('[data-toggle]').click();
-        h.shadow.querySelector('[data-close]').click();
+        h.open();
+        h.close();
         await respondQueue(h, 1, {download_revision:revisionB, idle_remaining:0});
         if (startupFirst) await respondQueue(h, 0, {download_revision:revisionA});
         await respondDownloads(h, 0, revisionB, [['track:123', Date.now()]]);
@@ -583,11 +592,11 @@ for (const reverse of [true, false]) {
     test(`out-of-order download responses across tabs preserve the cache and monotonic marks (${reverse ? 'reverse' : 'forward'} notifications)`, async t => {
         const storage = sharedStorage(), a = setup(t, storage, {deferDownloads:true}), b = setup(t, storage, {deferDownloads:true});
         await a.settle(); await b.settle();
-        const syncA = a.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords, stamp = Date.now();
-        syncA(revisionA);
-        b.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords(revisionB);
+        const stamp = Date.now();
+        await observe(a, revisionA);
+        await observe(b, revisionB);
         await respondDownloads(b, 0, revisionB, [['track:123', stamp], ['track:789', stamp]]);
-        syncA(revisionB); // Already cached remotely while A is still in flight.
+        await observe(a, revisionB); // Cached remotely while A is still in flight.
         await respondDownloads(a, 0, revisionA, [['track:123', stamp - 100], ['track:456', stamp - 100]]);
         storage.flush({reverse});
         assert.equal(storage.get(DOWNLOAD_REVISION_KEY), revisionB, 'a late response cannot clobber another tab\'s committed revision');
@@ -607,10 +616,8 @@ for (const kind of ['network', 'timeout', 'http', 'malformed']) {
         const stamp = Date.now(), storage = sharedStorage({'beatport.downloaded.v1.track:123':stamp});
         const h = setup(t, storage, {deferDownloads:true});
         await h.settle();
-        const sync = h.w.__TM_BEATPORTDL_TEST_HOOKS__.syncDownloadedRecords, clock = queueClock(h);
-        sync(revisionA);
-        sync(revisionB);
-        sync(revisionC);
+        const clock = queueClock(h);
+        await observe(h, revisionA, revisionB, revisionC);
         const fail = request => {
             if (kind === 'network') request.onerror();
             else if (kind === 'timeout') request.ontimeout();
@@ -620,23 +627,20 @@ for (const kind of ['network', 'timeout', 'http', 'malformed']) {
         fail(downloadRequests(h)[0]);
         await h.settle();
         assert.equal(downloadRequests(h).length, 2, 'the latest distinct observation gets one follow-up attempt');
-        sync(revisionC);
+        await observe(h, revisionC);
         fail(downloadRequests(h)[1]);
         await h.settle();
         assert.equal(downloadRequests(h).length, 2, 'a repeated revision cannot turn failure into an automatic retry loop');
         assert.equal(storage.get(DOWNLOAD_REVISION_KEY), undefined);
         assert.equal(h.w.document.querySelector('article button').textContent, '✓');
         assert.deepEqual(clock.delays(), []);
-        h.setSnapshot({download_revision:revisionC});
-        h.shadow.querySelector('[data-toggle]').click();
-        await h.settle();
-        h.shadow.querySelector('[data-close]').click();
+        await observe(h, revisionC);
         assert.equal(downloadRequests(h).length, 3, 'a normal queue observation recovers after failure');
         await respondDownloads(h, 2, revisionC, [['track:123', stamp - 100], ['track:456', stamp]]);
         assert.equal(storage.get(DOWNLOAD_REVISION_KEY), revisionC);
         assert.equal(storage.get('beatport.downloaded.v1.track:123'), stamp);
         assert.equal(storage.get('beatport.downloaded.v1.track:456'), stamp);
-        sync(revisionC);
+        await observe(h, revisionC);
         assert.equal(downloadRequests(h).length, 3);
         assert.deepEqual(clock.delays(), []);
         assert(h.requests.every(request => request.method === 'GET' && /\/(jobs|downloads)$/.test(request.url)));
@@ -646,11 +650,11 @@ for (const kind of ['network', 'timeout', 'http', 'malformed']) {
 
 test('account settings send credentials only to the authenticated local helper and clear them', async t => {
     const h=setup(t),stored=[];h.w.GM_setValue=(key,value)=>stored.push([key,value]);
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    const user=h.shadow.querySelector('[data-account-username]'),pass=h.shadow.querySelector('[data-account-password]');
+    h.open();await h.settle();
+    const user=h.q('[data-account-username]'),pass=h.q('[data-account-password]');
     assert.equal(user.value,'');assert.equal(pass.value,'');assert.equal(pass.type,'password');
     user.value='  fixture-account  ';pass.value=' fixture: # password ';
-    const save=h.shadow.querySelector('[data-account-save]');save.click();save.click();
+    const save=h.q('[data-account-save]');save.click();save.click();
     assert.equal(user.value,'');assert.equal(pass.value,'');await h.settle();
     const sent=h.requests.filter(r=>r.url.endsWith('/account'));assert.equal(sent.length,1);
     assert.equal(sent[0].url,'http://127.0.0.1:17854/account');assert.equal(sent[0].method,'POST');
@@ -658,7 +662,7 @@ test('account settings send credentials only to the authenticated local helper a
     assert.deepEqual(JSON.parse(sent[0].data),{username:'fixture-account',password:' fixture: # password '});
     assert(!JSON.stringify(stored).includes('fixture: # password'));
     assert(!h.shadow.textContent.includes('fixture: # password'));
-    assert.match(h.shadow.querySelector('[data-account-result]').textContent,/next download signs in again/);
+    assert.match(h.q('[data-account-result]').textContent,/next download signs in again/);
     assert(!h.requests.some(r=>r.url.endsWith('/retry-failed')||r.url.endsWith('/resume')));
 });
 
@@ -686,10 +690,10 @@ function accountKey(h, target, key) {
 
 for (const key of ['Enter', ' ']) {
     test(`account summary leaves ${JSON.stringify(key)} activation to the browser without submitting`, async t => {
-        const h=setup(t);h.shadow.querySelector('[data-toggle]').click();await h.settle();
-        const details=h.shadow.querySelector('[data-account]'),summary=details.querySelector('summary');
-        const user=h.shadow.querySelector('[data-account-username]'),pass=h.shadow.querySelector('[data-account-password]');
-        const feedback=h.shadow.querySelector('[data-account-result]');
+        const h=setup(t);h.open();await h.settle();
+        const details=h.q('[data-account]'),summary=details.querySelector('summary');
+        const user=h.q('[data-account-username]'),pass=h.q('[data-account-password]');
+        const feedback=h.q('[data-account-result]');
         for (const open of [false,true]) {
             details.open=open;
             for (const populated of [false,true]) {
@@ -711,10 +715,10 @@ for (const key of ['Enter', ' ']) {
 for (const field of ['username','password']) {
     test(`Enter in the account ${field} submits once and clears credentials privately`, async t => {
         const storage=sharedStorage(),h=setup(t,storage);
-        h.shadow.querySelector('[data-toggle]').click();await h.settle();
-        h.shadow.querySelector('[data-account]').open=true;
-        const user=h.shadow.querySelector('[data-account-username]'),pass=h.shadow.querySelector('[data-account-password]');
-        const target=h.shadow.querySelector(`[data-account-${field}]`);
+        h.open();await h.settle();
+        h.q('[data-account]').open=true;
+        const user=h.q('[data-account-username]'),pass=h.q('[data-account-password]');
+        const target=h.q(`[data-account-${field}]`);
         user.value='  fixture-account  ';pass.value=' fixture: # password ';
         assert.equal(accountKey(h,target,' ').defaultPrevented,false);
         assert(!h.requests.some(r=>r.url.endsWith('/account')));
@@ -734,18 +738,18 @@ for (const field of ['username','password']) {
         assert.equal(h.w.localStorage.length,0);assert.equal(h.w.sessionStorage.length,0);
         assert(!h.shadow.textContent.includes(' fixture: # password '));
         assert(!h.requests.some(r=>r.url.endsWith('/retry-failed')||r.url.endsWith('/resume')));
-        h.shadow.querySelector('[data-close]').click();
+        h.close();
         assert.equal(user.value,'');assert.equal(pass.value,'');
     });
 }
 
 for (const key of ['Enter', ' ']) {
     test(`account Save button uses native ${JSON.stringify(key)} activation without a keydown submission`, async t => {
-        const h=setup(t);h.shadow.querySelector('[data-toggle]').click();await h.settle();
-        h.shadow.querySelector('[data-account]').open=true;
-        h.shadow.querySelector('[data-account-username]').value='fixture-account';
-        h.shadow.querySelector('[data-account-password]').value='fixture-secret';
-        const save=h.shadow.querySelector('[data-account-save]');
+        const h=setup(t);h.open();await h.settle();
+        h.q('[data-account]').open=true;
+        h.q('[data-account-username]').value='fixture-account';
+        h.q('[data-account-password]').value='fixture-secret';
+        const save=h.q('[data-account-save]');
         assert.equal(accountKey(h,save,key).defaultPrevented,false);
         assert(!h.requests.some(r=>r.url.endsWith('/account')));
         // Model the native click separately: jsdom has no keyboard defaults.
@@ -755,71 +759,71 @@ for (const key of ['Enter', ' ']) {
 }
 
 test('running jobs disable credential changes and collapsing clears unsaved fields', async t => {
-    const h=setup(t);h.setSnapshot({active:true});h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    const user=h.shadow.querySelector('[data-account-username]'),pass=h.shadow.querySelector('[data-account-password]');
+    const h=setup(t);h.setSnapshot({active:true});h.open();await h.settle();
+    const user=h.q('[data-account-username]'),pass=h.q('[data-account-password]');
     user.value='fixture';pass.value='fixture-secret';
-    assert.equal(h.shadow.querySelector('[data-account-save]').disabled,true);
-    assert.equal(h.shadow.querySelector('[data-account-busy]').hidden,false);
-    h.shadow.querySelector('[data-account-save]').click();
+    assert.equal(h.q('[data-account-save]').disabled,true);
+    assert.equal(h.q('[data-account-busy]').hidden,false);
+    h.q('[data-account-save]').click();
     accountKey(h,user,'Enter');accountKey(h,pass,'Enter');await h.settle();
     assert(!h.requests.some(r=>r.url.endsWith('/account')));
-    h.shadow.querySelector('[data-close]').click();assert.equal(user.value,'');assert.equal(pass.value,'');
+    h.close();assert.equal(user.value,'');assert.equal(pass.value,'');
 });
 
 test('invalid account fields are not submitted and failed requests do not retain secrets', async t => {
-    const h=setup(t);h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    const user=h.shadow.querySelector('[data-account-username]'),pass=h.shadow.querySelector('[data-account-password]');
-    user.value='fixture';h.shadow.querySelector('[data-account-save]').click();await h.settle();
+    const h=setup(t);h.open();await h.settle();
+    const user=h.q('[data-account-username]'),pass=h.q('[data-account-password]');
+    user.value='fixture';h.q('[data-account-save]').click();await h.settle();
     assert(!h.requests.some(r=>r.url.endsWith('/account')));
     const original=h.w.GM_xmlhttpRequest;
     h.w.GM_xmlhttpRequest=request=>request.url.endsWith('/account')?request.onerror():original(request);
-    pass.value='fixture-secret';h.shadow.querySelector('[data-account-save]').click();await h.settle();
+    pass.value='fixture-secret';h.q('[data-account-save]').click();await h.settle();
     assert.equal(pass.value,'');assert.equal(user.value,'');
-    assert.doesNotMatch(h.shadow.querySelector('[data-account-result]').textContent,/fixture-secret/);
-    assert.match(h.shadow.querySelector('[data-account-result]').textContent,/asleep or unavailable/);
+    assert.doesNotMatch(h.q('[data-account-result]').textContent,/fixture-secret/);
+    assert.match(h.q('[data-account-result]').textContent,/asleep or unavailable/);
 });
 
 test('manual retry controls require confirmation for all failures and offer transfer-only retry', async t => {
     const h=setup(t);
     h.setSnapshot({retryable_count:2,jobs:[{id:'a',title:'Prepared',state:'waiting_venus',mode:'library',label:'Transfer needs attention',error:'fixture'}]});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    const retryAll=h.shadow.querySelector('[data-retry-failed]');
+    h.open();await h.settle();
+    const retryAll=h.q('[data-retry-failed]');
     assert.equal(retryAll.hidden,false);assert.match(retryAll.textContent,/2/);
     h.w.confirm=()=>false;retryAll.click();await h.settle();
     assert(!h.requests.some(r=>r.url.endsWith('/retry-failed')));
     let prompt='';h.w.confirm=message=>{prompt=message;return true;};retryAll.click();await h.settle();
     assert.match(prompt,/older failures/);assert.match(prompt,/saved stage/);
     assert(h.requests.some(r=>r.url.endsWith('/retry-failed')));
-    const retry=h.shadow.querySelector('[data-jobs] button');assert.equal(retry.textContent,'Retry transfer');
+    const retry=h.q('[data-jobs] button');assert.equal(retry.textContent,'Retry transfer');
     retry.click();await h.settle();
     assert(h.requests.some(r=>r.url.endsWith('/retry')&&JSON.parse(r.data).id==='a'));
 });
 
 test('new failures turn the collapsed button red until History is reviewed', async t => {
-    const h=setup(t),button=h.shadow.querySelector('[data-toggle]');
+    const h=setup(t),button=h.q('[data-toggle]');
     const updated=Date.now()/1000+1;
     h.setSnapshot({jobs:[{id:'a',title:'New failure',state:'failed',mode:'local',label:'Needs attention',updated,error:'fixture'}]});
-    button.click();await h.settle();h.shadow.querySelector('[data-close]').click();
+    button.click();await h.settle();h.close();
     assert.equal(button.classList.contains('needs-attention'),true);assert.match(button.textContent,/1 to check/);
     button.click();await h.settle();
-    const history=h.shadow.querySelector('[data-history]');
+    const history=h.q('[data-history]');
     await clickSummary(history);
-    h.shadow.querySelector('[data-close]').click();
+    h.close();
     assert.equal(button.classList.contains('needs-attention'),false);
     // A genuinely new failure on the same job must notify again after retry.
     h.setSnapshot({jobs:[{id:'a',title:'Failed again',state:'failed',updated:updated+1,error:'fixture'}]});
-    button.click();history.open=false;await h.settle();h.shadow.querySelector('[data-close]').click();
+    button.click();history.open=false;await h.settle();h.close();
     assert.equal(button.classList.contains('needs-attention'),true);
 });
 
 const failure = (id, updated) => ({id, updated, title:id, state:'failed', error:'fixture'});
 async function showFailures(h, jobs) {
     h.setSnapshot({jobs});
-    h.shadow.querySelector('[data-toggle]').click();
+    h.open();
     await h.settle();
 }
 function reviewHistory(h) {
-    const history = h.shadow.querySelector('[data-history]');
+    const history = h.q('[data-history]');
     history.open = true;
     history.dispatchEvent(new h.w.Event('toggle'));
 }
@@ -829,8 +833,8 @@ test('remote History review clears collapsed attention without polling or waking
     const a = setup(t, storage), b = setup(t, storage);
     await showFailures(a, [failure('a', 100)]);
     await showFailures(b, [failure('a', 100)]);
-    const button = b.shadow.querySelector('[data-toggle]');
-    b.shadow.querySelector('[data-close]').click();
+    const button = b.q('[data-toggle]');
+    b.close();
     assert.equal(button.classList.contains('needs-attention'), true);
     assert.match(button.textContent, /1 to check/);
     assert.equal(storage.get(SEEN_KEY), undefined, 'opening the panel alone does not review failed History');
@@ -839,8 +843,8 @@ test('remote History review clears collapsed attention without polling or waking
     assert.equal(button.classList.contains('needs-attention'), false);
     assert.equal(button.textContent, 'Downloads');
     assert.equal(button.title, 'Open download queue');
-    assert.equal(b.shadow.querySelector('[data-panel]').hidden, true);
-    assert.equal(b.shadow.querySelector('[data-history]').open, false);
+    assert.equal(b.q('[data-panel]').hidden, true);
+    assert.equal(b.q('[data-history]').open, false);
     assert.deepEqual([a.requests.length, b.requests.length], requests);
     assert([...a.requests, ...b.requests].every(r => r.method === 'GET'));
     assert.equal(a.downloads.length + b.downloads.length, 0);
@@ -872,9 +876,9 @@ for (const reverse of [false, true]) {
         storage.flush({reverse});
         assert.deepEqual(storage.get(SEEN_KEY), {a:100, b:101, same:110});
         for (const h of [a, b]) {
-            h.shadow.querySelector('[data-close]').click();
-            assert.equal(h.shadow.querySelector('[data-toggle]').classList.contains('needs-attention'), false);
-            assert.equal(h.shadow.querySelector('[data-toggle]').textContent, 'Downloads');
+            h.close();
+            assert.equal(h.q('[data-toggle]').classList.contains('needs-attention'), false);
+            assert.equal(h.q('[data-toggle]').textContent, 'Downloads');
         }
         storage.flush({reverse});
         const writes = storage.writes.length;
@@ -889,16 +893,16 @@ test('a new failure after retry needs a new review and an older tab cannot lower
     const a = setup(t, storage), b = setup(t, storage);
     await showFailures(a, [failure('same', 100)]);
     await showFailures(b, [failure('same', 100)]);
-    b.shadow.querySelector('[data-close]').click();
+    b.close();
     reviewHistory(a); storage.flush();
     a.setSnapshot({jobs:[{id:'same', title:'Retrying', state:'queued'}], paused:true});
-    a.shadow.querySelector('[data-history-jobs] button').click(); await a.settle();
+    a.q('[data-history-jobs] button').click(); await a.settle();
     assert(a.requests.some(r => r.method === 'POST' && r.url.endsWith('/retry')));
-    a.shadow.querySelector('[data-history]').open = false;
-    a.shadow.querySelector('[data-close]').click();
+    a.q('[data-history]').open = false;
+    a.close();
     await showFailures(a, [failure('same', 120)]);
-    a.shadow.querySelector('[data-close]').click();
-    const button = a.shadow.querySelector('[data-toggle]');
+    a.close();
+    const button = a.q('[data-toggle]');
     assert.equal(button.classList.contains('needs-attention'), true);
     assert.match(button.textContent, /1 to check/);
     assert.deepEqual(storage.get(SEEN_KEY), {same:100});
@@ -906,22 +910,22 @@ test('a new failure after retry needs a new review and an older tab cannot lower
     assert.deepEqual(storage.get(SEEN_KEY), {same:120});
     // B still has the pre-retry failure snapshot, but reviewing it must not
     // downgrade the watermark or make that older failure look unseen again.
-    b.shadow.querySelector('[data-toggle]').click(); await b.settle(); reviewHistory(b);
-    b.shadow.querySelector('[data-close]').click(); storage.flush();
+    b.open(); await b.settle(); reviewHistory(b);
+    b.close(); storage.flush();
     assert.deepEqual(storage.get(SEEN_KEY), {same:120});
-    assert.equal(b.shadow.querySelector('[data-toggle]').classList.contains('needs-attention'), false);
+    assert.equal(b.q('[data-toggle]').classList.contains('needs-attention'), false);
 });
 
 test('a full Issues review survives reload beyond 200 jobs and a fresh failure still alerts',async t=>{
     const storage=sharedStorage({[ALERTS_SINCE_KEY]:50});
     const issues=Array.from({length:221},(_,i)=>failure('issue'+i,100+i));
     const h=enhanced(t,{issues},undefined,storage);await h.settle();
-    h.q('[data-view=issues]').click();h.q('[data-close]').click();
+    h.q('[data-view=issues]').click();h.close();
     assert.equal(h.q('[data-toggle]').textContent,'Downloads');
-    const b=enhanced(t,{issues},undefined,storage);await b.settle();b.q('[data-close]').click();
+    const b=enhanced(t,{issues},undefined,storage);await b.settle();b.close();
     assert.equal(b.q('[data-toggle]').textContent,'Downloads');
     issues[0]=failure('issue0',500);
-    b.q('[data-toggle]').click();await b.settle();b.q('[data-close]').click();
+    b.open();await b.settle();b.close();
     assert.equal(b.q('[data-toggle]').textContent,'Downloads · 1 to check');
 });
 
@@ -942,8 +946,8 @@ test('concurrent merges keep the newest 200 entries with a stable tie-break at t
     assert(storage.writes.filter(write => write.key === SEEN_KEY).every(write => Object.keys(write.value).length <= 200));
     const c = setup(t, storage);
     await showFailures(c, [failure('new', 200), failure('a', 100)]);
-    c.shadow.querySelector('[data-close]').click();
-    assert.equal(c.shadow.querySelector('[data-toggle]').classList.contains('needs-attention'), false);
+    c.close();
+    assert.equal(c.q('[data-toggle]').classList.contains('needs-attention'), false);
 });
 
 test('remote acknowledgment preserves historical suppression and transfer review semantics', async t => {
@@ -954,14 +958,14 @@ test('remote acknowledgment preserves historical suppression and transfer review
     await showFailures(b, jobs);
     // The visible current transfer is reviewed without expanding History.
     assert.deepEqual(storage.get(SEEN_KEY), {transfer:101});
-    b.shadow.querySelector('[data-close]').click();
+    b.close();
     await showFailures(a, jobs); reviewHistory(a); storage.flush();
     assert.deepEqual(storage.get(SEEN_KEY), {transfer:101, failed:100});
-    assert.equal(b.shadow.querySelector('[data-toggle]').textContent, 'Downloads · 1');
-    assert.equal(b.shadow.querySelector('[data-toggle]').classList.contains('needs-attention'), false);
+    assert.equal(b.q('[data-toggle]').textContent, 'Downloads · 1');
+    assert.equal(b.q('[data-toggle]').classList.contains('needs-attention'), false);
     // An expanded History inside a collapsed panel does not review new errors.
     reviewHistory(b); storage.flush();
-    assert.equal(b.shadow.querySelector('[data-panel]').hidden, true);
+    assert.equal(b.q('[data-panel]').hidden, true);
 });
 
 for (const active of [true, false]) {
@@ -980,25 +984,25 @@ for (const active of [true, false]) {
         assert.deepEqual(timerCalls, before);
         assert.equal(b.requests.length, requests);
         assert.equal(b.downloads.length, 0);
-        assert.equal(b.shadow.querySelector('[data-toggle]').textContent, 'Downloads');
+        assert.equal(b.q('[data-toggle]').textContent, 'Downloads');
     });
 }
 
 test('duplicate jobs appear in History without retry or error attention', async t => {
     const h=setup(t);h.setSnapshot({retryable_count:0,jobs:[{id:'a',title:'Existing track',state:'completed',label:'Duplicate',detail:'Existing file kept',updated:Date.now()/1000+1}]});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.match(h.shadow.querySelector('[data-history-jobs]').textContent,/Duplicate/);
-    assert.equal(h.shadow.querySelector('[data-history-jobs] button'),null);
-    assert.equal(h.shadow.querySelector('[data-retry-failed]').hidden,true);
-    h.shadow.querySelector('[data-close]').click();
-    assert.equal(h.shadow.querySelector('[data-toggle]').classList.contains('needs-attention'),false);
+    h.open();await h.settle();
+    assert.match(h.q('[data-history-jobs]').textContent,/Duplicate/);
+    assert.equal(h.q('[data-history-jobs] button'),null);
+    assert.equal(h.q('[data-retry-failed]').hidden,true);
+    h.close();
+    assert.equal(h.q('[data-toggle]').classList.contains('needs-attention'),false);
 });
 
 test('completed rows combine count and destination into one delivery line', async t => {
     const h=setup(t);h.setSnapshot({jobs:[
         {id:'a',title:'Single',mode:'library',state:'completed',label:'Delivered to Venus',files:1,complete:1},
         {id:'b',title:'Batch',mode:'local',state:'completed',label:'Saved locally',files:3,complete:3}]});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    h.open();await h.settle();
     const rows=h.shadow.querySelectorAll('[data-history-jobs] article');
     assert.equal(rows[0].querySelector('small').hidden,true);
     assert.match(rows[0].textContent,/1\/1 file delivered to Venus/);
@@ -1008,27 +1012,27 @@ test('completed rows combine count and destination into one delivery line', asyn
 
 test('history offers independent completed and failed clearing', async t => {
     const h=setup(t);h.setSnapshot({completed_history_count:2,failed_history_count:1});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-clear-completed]').hidden,false);
-    assert.equal(h.shadow.querySelector('[data-clear-failed]').hidden,false);
-    h.w.confirm=()=>true;h.shadow.querySelector('[data-clear-failed]').click();await h.settle();
+    h.open();await h.settle();
+    assert.equal(h.q('[data-clear-completed]').hidden,false);
+    assert.equal(h.q('[data-clear-failed]').hidden,false);
+    h.w.confirm=()=>true;h.q('[data-clear-failed]').click();await h.settle();
     assert(h.requests.some(r=>r.url.endsWith('/history/clear-failed')));
     assert(!h.requests.some(r=>r.url.endsWith('/history/clear-completed')));
 });
 
 test('idle countdown displays minutes and seconds without sending keepalive requests', async t => {
     const h=setup(t);h.setSnapshot({idle_remaining:272});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-sleep]').textContent,'Helper sleeps in 4:32');
+    h.open();await h.settle();
+    assert.equal(h.q('[data-sleep]').textContent,'Helper sleeps in 4:32');
     assert.equal(h.requests.filter(r=>r.method==='POST').length,0);
     h.setSnapshot({active:true,idle_remaining:null});
-    h.shadow.querySelector('[data-close]').click();h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-sleep]').hidden,true);
-    assert.equal(h.shadow.querySelector('[data-sleep]').textContent,'');
+    h.close();h.open();await h.settle();
+    assert.equal(h.q('[data-sleep]').hidden,true);
+    assert.equal(h.q('[data-sleep]').textContent,'');
 });
 
 test('Start reconnect observes the queue without resuming or retrying', async t => {
-    const h=setup(t);h.shadow.querySelector('[data-wake]').click();await h.settle();
+    const h=setup(t);h.q('[data-wake]').click();await h.settle();
     assert(h.requests.some(r=>r.method==='GET'&&r.url.endsWith('/health')));
     assert(!h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/resume')));
     assert(!h.requests.some(r=>r.url.endsWith('/retry-failed')));
@@ -1036,30 +1040,30 @@ test('Start reconnect observes the queue without resuming or retrying', async t 
 
 test('queue starts collapsed, has no backdrop and stays above the player area', async t => {
     const h=setup(t),host=h.w.document.getElementById('tm-beatportdl-queue');
-    assert.equal(h.shadow.querySelector('[data-panel]').hidden,true);
+    assert.equal(h.q('[data-panel]').hidden,true);
     assert.equal(host.style.pointerEvents,'none');assert.equal(host.style.top,'88px');
-    assert.match(h.shadow.querySelector('style').textContent,/100dvh - 250px/);
+    assert.match(h.q('style').textContent,/100dvh - 250px/);
     assert.equal(h.w.document.getElementById('tm-beatportdl-mode'),null);
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-panel]').hidden,false);
+    h.open();await h.settle();
+    assert.equal(h.q('[data-panel]').hidden,false);
     h.w.document.getElementById('player').dispatchEvent(new h.w.Event('pointerdown',{bubbles:true,composed:true}));
-    assert.equal(h.shadow.querySelector('[data-panel]').hidden,true);
+    assert.equal(h.q('[data-panel]').hidden,true);
 });
 
 test('panel can move sides and never intercepts keyboard playback outside it', t => {
     const h=setup(t),host=h.w.document.getElementById('tm-beatportdl-queue');
-    h.shadow.querySelector('[data-side]').click();assert.equal(host.style.left,'8px');
+    h.q('[data-side]').click();assert.equal(host.style.left,'8px');
     let keys=0;h.w.addEventListener('keydown',()=>keys++);
-    h.shadow.querySelector('[data-links]').dispatchEvent(new h.w.KeyboardEvent('keydown',{key:' ',bubbles:true,composed:true}));
+    h.q('[data-links]').dispatchEvent(new h.w.KeyboardEvent('keydown',{key:' ',bubbles:true,composed:true}));
     assert.equal(keys,0);
     h.w.document.getElementById('player').dispatchEvent(new h.w.KeyboardEvent('keydown',{key:' ',bubbles:true}));
     assert.equal(keys,1);
 });
 
 for(const localOnly of [false,true]) test(`direct jobs retain ${localOnly?'local':'library'} mode and never generate TXT files`, async t => {
-    const h=setup(t);h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    const h=setup(t);h.open();await h.settle();
     h.w.BEATPORTDL_CONFIG.setLocalOnly(localOnly);
-    assert.equal(h.shadow.querySelector('[data-route][aria-pressed="true"]').dataset.route,localOnly?'local':'library');
+    assert.equal(h.q('[data-route][aria-pressed="true"]').dataset.route,localOnly?'local':'library');
     const icon=h.w.document.querySelector('article button');icon.click();icon.click();
     // A destination change while the helper responds only affects later jobs.
     h.w.BEATPORTDL_CONFIG.setLocalOnly(!localOnly);await h.settle();
@@ -1074,36 +1078,36 @@ test('sleeping helper uses one Hazel wake file before direct submission and rele
     const respond=h.w.GM_xmlhttpRequest;let awake=false;
     h.w.GM_xmlhttpRequest=request=>request.url.endsWith('/health')&&!awake?request.onerror():respond(request);
     h.w.document.querySelector('article button').click();
-    h.shadow.querySelector('[data-wake]').click();await h.settle();
+    h.q('[data-wake]').click();await h.settle();
     assert.equal(h.downloads.length,1,'concurrent wake requests share one file');
     assert.match(h.downloads[0].download,/^beatportdl-wake-\d+\.txt$/);
     assert.equal(h.requests.filter(r=>r.method==='POST').length,0);
     awake=true;await clock.tick(1000);
     assert.equal(h.requests.filter(r=>r.method==='POST'&&r.url.endsWith('/jobs')).length,1);
     assert.equal(h.downloads.length,1,'no per-track TXT after wake');
-    h.w.__TM_BEATPORTDL_TEST_HOOKS__.cleanupObjectUrls();
+    h.w.dispatchEvent(new h.w.Event('pagehide'));
     assert.deepEqual(h.revoked,['blob:fixture']);
     assert(!clock.delays().includes(10000),'URL cleanup timer is cancelled');
 });
 
 test('untrusted job titles are text and successful delivery does not claim Music import', async t => {
     const h=setup(t);h.setSnapshot({jobs:[{id:'a'.repeat(32),title:'<img src=x onerror=alert(1)>',state:'completed',mode:'library',label:'Delivered to Venus',files:1,complete:1}]});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('img'),null);assert.match(h.shadow.textContent,/1\/1 file delivered to Venus/);
+    h.open();await h.settle();
+    assert.equal(h.q('img'),null);assert.match(h.shadow.textContent,/1\/1 file delivered to Venus/);
     assert.doesNotMatch(h.shadow.textContent,/Apple Music importing|handled remotely by the Mac mini/);
 });
 
 test('failed submission never silently falls back to Hazel text files', async t => {
-    const h=setup(t);h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    const h=setup(t);h.open();await h.settle();
     h.w.GM_xmlhttpRequest=request=>request.onload({status:403,responseText:'{"error":"Helper pairing required."}'});
     h.w.document.querySelector('article button').click();await h.settle();
-    assert.equal(h.downloads.length,0);assert.match(h.shadow.querySelector('[data-message]').textContent,/pairing required/);
+    assert.equal(h.downloads.length,0);assert.match(h.q('[data-message]').textContent,/pairing required/);
 });
 
 test('an awake helper never needs a wake file even after reconnecting', async t => {
     const h=setup(t);await h.settle();
-    h.shadow.querySelector('[data-wake]').click();await h.settle();
-    h.shadow.querySelector('[data-wake]').click();await h.settle();
+    h.q('[data-wake]').click();await h.settle();
+    h.q('[data-wake]').click();await h.settle();
     assert.equal(h.downloads.length,0);
 });
 
@@ -1115,7 +1119,7 @@ test('launchd discovery, open panels, polling and restored tabs never use the ac
     await h.settle();
     const clock=queueClock(h);
     h.setSnapshot({active:true, idle_remaining:null});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    h.open();await h.settle();
     await clock.tick(1500);
     h.setSnapshot({active:false,idle_remaining:0});
     await clock.tick(1500);
@@ -1136,7 +1140,7 @@ test('launchd coalesces explicit wake requests and submits directly without a tr
         else respond(request);
     };
     h.w.document.querySelector('article button').click();
-    h.shadow.querySelector('[data-wake]').click();await h.settle();
+    h.q('[data-wake]').click();await h.settle();
     assert.equal(h.requests.filter(isActivation).length,1);
     assert.equal(activation.url,'http://127.0.0.1:17855/wake');
     assert.equal(activation.method,'POST');
@@ -1153,15 +1157,15 @@ test('launchd startup failure never falls back to Hazel or submits a job', async
     assert.equal(h.requests.filter(isActivation).length,1);
     assert.equal(h.requests.filter(r=>r.method==='POST'&&r.url.endsWith('/jobs')).length,0);
     assert.equal(h.downloads.length,0);
-    assert.match(h.shadow.querySelector('[data-message]').textContent,/macOS installation/);
+    assert.match(h.q('[data-message]').textContent,/macOS installation/);
 });
 
 test('launchd pairing is explicit, debounced and opens the requesting browser without a file', async t => {
     const h=setup(t, sharedStorage({[LAUNCHD_MODE]:'launchd'}));await h.settle();
     h.w.BEATPORTDL_CONFIG.getHelperToken=()=>'';
     Object.defineProperty(h.w.navigator,'userAgent',{value:'Mozilla/5.0 Version/27.0 Safari/605.1.15'});
-    h.shadow.querySelector('[data-repair-pair]').click();
-    h.shadow.querySelector('[data-repair-pair]').click();await h.settle();
+    h.q('[data-repair-pair]').click();
+    h.q('[data-repair-pair]').click();await h.settle();
     const requests=h.requests.filter(isActivation);
     assert.equal(requests.length,1);
     assert.equal(requests[0].url,'http://127.0.0.1:17855/pair');
@@ -1173,63 +1177,63 @@ test('launchd pairing is explicit, debounced and opens the requesting browser wi
 test('historical failures stay collapsed, capped at ten, and do not set an error badge', async t => {
     const h=setup(t);
     h.setSnapshot({history_count:1000,jobs:Array.from({length:30},(_,i)=>({id:String(i),title:'Old track '+i,state:'failed',mode:'local',label:'Needs attention',updated:1,error:'Old failure'}))});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-history]').open,false);
-    assert.equal(h.shadow.querySelector('[data-history-jobs]').children.length,10);
-    assert.match(h.shadow.querySelector('[data-history-title]').textContent,/latest 10 of 1000/);
-    assert.equal(h.shadow.querySelector('[data-toggle]').textContent,'Downloads');
-    assert.equal(h.shadow.querySelector('[data-jobs]').textContent,'No current downloads.');
+    h.open();await h.settle();
+    assert.equal(h.q('[data-history]').open,false);
+    assert.equal(h.q('[data-history-jobs]').children.length,10);
+    assert.match(h.q('[data-history-title]').textContent,/latest 10 of 1000/);
+    assert.equal(h.q('[data-toggle]').textContent,'Downloads');
+    assert.equal(h.q('[data-jobs]').textContent,'No current downloads.');
 });
 
 test('current jobs remain separate and clear history preserves logs without an undo control', async t => {
     const h=setup(t);h.setSnapshot({jobs:[{id:'a',title:'Current',state:'processing',mode:'library',label:'Converting'},
         {id:'b',title:'Old',state:'completed',mode:'local',label:'Saved locally'}]});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-jobs]').children.length,1);
-    assert.equal(h.shadow.querySelector('[data-toggle]').textContent,'Downloads · 1');
-    h.w.confirm=()=>false;h.shadow.querySelector('[data-clear-completed]').click();await h.settle();
+    h.open();await h.settle();
+    assert.equal(h.q('[data-jobs]').children.length,1);
+    assert.equal(h.q('[data-toggle]').textContent,'Downloads · 1');
+    h.w.confirm=()=>false;h.q('[data-clear-completed]').click();await h.settle();
     assert.equal(h.requests.filter(r=>r.method==='POST').length,0);
-    let prompt='';h.w.confirm=message=>{prompt=message;return true;};h.shadow.querySelector('[data-clear-completed]').click();await h.settle();
+    let prompt='';h.w.confirm=message=>{prompt=message;return true;};h.q('[data-clear-completed]').click();await h.settle();
     assert(h.requests.some(r=>r.url.endsWith('/history/clear-completed')));
     assert.match(prompt,/retry log will be kept/);assert.doesNotMatch(prompt,/undo/i);
-    assert.equal(h.shadow.querySelector('[data-restore-history]'),null);
+    assert.equal(h.q('[data-restore-history]'),null);
     assert.doesNotMatch(h.shadow.textContent,/Undo clear/);
 });
 
 test('Venus status button is disabled when connected and connects when disconnected', async t => {
     const h=setup(t);
     h.setSnapshot({venus:true,note:'Venus connected'});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-venus]').hidden,true);
-    const status=h.shadow.querySelector('[data-connect]');
+    h.open();await h.settle();
+    assert.equal(h.q('[data-venus]').hidden,true);
+    const status=h.q('[data-connect]');
     assert.equal(status.hidden,true);assert.equal(status.disabled,true);
-    assert.equal(h.shadow.querySelector('[data-online]').textContent,'Venus connected');
+    assert.equal(h.q('[data-online]').textContent,'Venus connected');
     assert.equal(status.textContent,'Venus Connected');
-    assert.doesNotMatch(h.shadow.querySelector('[data-message]').textContent,/Venus connected/);
+    assert.doesNotMatch(h.q('[data-message]').textContent,/Venus connected/);
     const requests=h.requests.length;status.click();await h.settle();assert.equal(h.requests.length,requests);
-    h.setSnapshot({venus:false,note:''});h.shadow.querySelector('[data-toggle]').click();h.shadow.querySelector('[data-toggle]').click();await h.settle();
+    h.setSnapshot({venus:false,note:''});h.open();h.open();await h.settle();
     assert.equal(status.disabled,false);assert.equal(status.textContent,'Venus Disconnected');
-    assert.equal(h.shadow.querySelector('[data-venus]').hidden,false);
+    assert.equal(h.q('[data-venus]').hidden,false);
     status.click();await h.settle();assert(h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/connect')));
 });
 
 test('paired browser has clear connection status and no prominent setup prompt', async t => {
     const h=setup(t);await h.settle();
-    assert.equal(h.shadow.querySelector('[data-pairing-status]').textContent,'Connected to local helper');
-    assert.equal(h.shadow.querySelector('[data-auto-pair]').hidden,true);
-    assert.equal(h.shadow.querySelector('[data-pair]').open,false);
+    assert.equal(h.q('[data-pairing-status]').textContent,'Connected to local helper');
+    assert.equal(h.q('[data-auto-pair]').hidden,true);
+    assert.equal(h.q('[data-pair]').open,false);
 });
 
 test('automatic pairing needs no key and targets the requesting browser with one wake file', async t => {
     const h=setup(t);await h.settle();h.w.BEATPORTDL_CONFIG.getHelperToken=()=>'';
     Object.defineProperty(h.w.navigator,'userAgent',{value:'Mozilla/5.0 Chrome/150.0 Safari/537.36'});
-    h.shadow.querySelector('[data-wake]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-auto-pair]').hidden,false);
-    h.shadow.querySelector('[data-auto-pair]').click();h.shadow.querySelector('[data-auto-pair]').click();
+    h.q('[data-wake]').click();await h.settle();
+    assert.equal(h.q('[data-auto-pair]').hidden,false);
+    h.q('[data-auto-pair]').click();h.q('[data-auto-pair]').click();
     assert.equal(h.downloads.length,1);
     assert.match(h.downloads[0].download,/^beatportdl-wake-pair-chrome-\d+\.txt$/);
-    assert.match(h.shadow.querySelector('[data-message]').textContent,/Approve Update in Tampermonkey/);
-    assert.match(h.shadow.querySelector('[data-message]').textContent,/resetting settings, cancel/);
+    assert.match(h.q('[data-message]').textContent,/Approve Update in Tampermonkey/);
+    assert.match(h.q('[data-message]').textContent,/resetting settings, cancel/);
     assert.equal(h.requests.filter(r=>r.method==='POST').length,0);
 });
 
@@ -1237,10 +1241,10 @@ test('Safari pairing uses Safari and a rejected key shows a repair action', asyn
     const h=setup(t);await h.settle();
     Object.defineProperty(h.w.navigator,'userAgent',{value:'Mozilla/5.0 Version/27.0 Safari/605.1.15'});
     h.w.GM_xmlhttpRequest=request=>request.onload({status:403,responseText:'{"error":"Helper pairing required."}'});
-    h.shadow.querySelector('[data-toggle]').click();await h.settle();
-    assert.equal(h.shadow.querySelector('[data-auto-pair]').hidden,false);
-    assert.match(h.shadow.querySelector('[data-pairing-status]').textContent,/needs repair/);
-    h.shadow.querySelector('[data-auto-pair]').click();
+    h.open();await h.settle();
+    assert.equal(h.q('[data-auto-pair]').hidden,false);
+    assert.match(h.q('[data-pairing-status]').textContent,/needs repair/);
+    h.q('[data-auto-pair]').click();
     assert.match(h.downloads[0].download,/^beatportdl-wake-pair-safari-/);
 });
 
@@ -1249,10 +1253,10 @@ test('a browser-origin rejection is not mislabeled as broken pairing', async t =
     h.w.GM_xmlhttpRequest=request=>request.onload(request.method==='POST'
         ? {status:403,responseText:JSON.stringify({code:'origin_rejected',error:'Browser request origin rejected; the pairing key is valid.'})}
         : {status:200,responseText:'{"ok":true}'});
-    h.shadow.querySelector('[data-connect]').click();await h.settle();
-    assert.match(h.shadow.querySelector('[data-message]').textContent,/pairing key is valid/);
-    assert.equal(h.shadow.querySelector('[data-auto-pair]').hidden,true);
-    assert.doesNotMatch(h.shadow.querySelector('[data-pairing-status]').textContent,/needs repair/);
+    h.q('[data-connect]').click();await h.settle();
+    assert.match(h.q('[data-message]').textContent,/pairing key is valid/);
+    assert.equal(h.q('[data-auto-pair]').hidden,true);
+    assert.doesNotMatch(h.q('[data-pairing-status]').textContent,/needs repair/);
 });
 
 // Control only window timers; lifecycle tests never wait on wall-clock polling.
@@ -1307,16 +1311,16 @@ async function respondAction(h, index, status = 200) {
 test('successful retry during a pending read drains a fresh queue read after stale idle completion', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true}), clock = queueClock(h);
     await respondQueueRead(h, 0, {jobs:[failure('work', 100)]});
-    h.shadow.querySelector('[data-toggle]').click();
-    h.shadow.querySelector('[data-history-jobs] button').click();
+    h.open();
+    h.q('[data-history-jobs] button').click();
     await h.settle();
-    h.shadow.querySelector('[data-close]').click();
+    h.close();
     assert(h.requests.some(request => request.method === 'POST' && request.url.endsWith('/retry')));
     assert.equal(queueReads(h).length, 2, 'the existing queue read stays single-flight');
     await respondQueueRead(h, 1, {idle_remaining:0});
     assert.equal(queueReads(h).length, 3, 'successful retry must not lose its refresh to the stale idle response');
     await respondQueueRead(h, 2, {active:true, jobs:[{id:'work', title:'Retrying work', state:'queued'}]});
-    assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Retrying work/);
+    assert.match(h.q('[data-jobs]').textContent, /Retrying work/);
     assert.deepEqual(clock.delays(), [1500]);
     await clock.tick(1500);
     await respondQueueRead(h, 3, {idle_remaining:0});
@@ -1339,26 +1343,25 @@ for (const [name, selector, endpoint, initial, fresh] of [
         const h = setup(t, sharedStorage(), {deferJobs:true}), clock = queueClock(h);
         await respondQueueRead(h, 0, {history_count:1, jobs:[failure('old', 100)], ...initial});
         h.w.confirm = () => true;
-        h.shadow.querySelector('[data-links]').value = 'https://www.beatport.com/track/example/123';
-        h.shadow.querySelector('[data-account-username]').value = 'fixture';
-        h.shadow.querySelector('[data-account-password]').value = 'fixture';
-        h.shadow.querySelector('[data-toggle]').click();
-        if (selector) h.shadow.querySelector(selector).click();
-        else h.w.__TM_BEATPORTDL_TEST_HOOKS__.submitDownloadJob(
-            {type:'track', id:'123', url:'https://www.beatport.com/track/example/123'}, h.w.document.createElement('button'));
+        h.q('[data-links]').value = 'https://www.beatport.com/track/example/123';
+        h.q('[data-account-username]').value = 'fixture';
+        h.q('[data-account-password]').value = 'fixture';
+        h.open();
+        if (selector) h.q(selector).click();
+        else h.w.document.querySelector('article button').click();
         await h.settle();
-        h.shadow.querySelector('[data-close]').click();
+        h.close();
         assert(actionPosts(h).some(request => request.url.endsWith(endpoint)));
         assert.equal(queueReads(h).length, 2);
         await respondQueueRead(h, 1, {idle_remaining:0, download_revision:revisionA, note:'Obsolete snapshot'});
         assert.equal(queueReads(h).length, 3);
-        assert.doesNotMatch(h.shadow.querySelector('[data-message]').textContent, /Obsolete snapshot/);
+        assert.doesNotMatch(h.q('[data-message]').textContent, /Obsolete snapshot/);
         assert.equal(downloadRequests(h).length, 0, 'obsolete queue data must not start a download-record sync');
         await respondQueueRead(h, 2, {history_count:0, note:'Updated after action', ...fresh});
-        assert.equal(h.shadow.querySelector('[data-history-title]').textContent, 'History · empty');
-        assert.equal(h.shadow.querySelector('[data-message]').textContent, fresh.paused ? 'Queue saved and paused.' : 'Updated after action');
-        assert.equal(h.shadow.querySelector('[data-pause]').textContent, fresh.paused ? 'Resume queue' : 'Pause after current job');
-        assert.equal(h.shadow.querySelector('[data-connect]').disabled, !!fresh.venus);
+        assert.equal(h.q('[data-history-title]').textContent, 'History · empty');
+        assert.equal(h.q('[data-message]').textContent, fresh.paused ? 'Queue saved and paused.' : 'Updated after action');
+        assert.equal(h.q('[data-pause]').textContent, fresh.paused ? 'Resume queue' : 'Pause after current job');
+        assert.equal(h.q('[data-connect]').disabled, !!fresh.venus);
         if (fresh.active) {
             await clock.tick(1500);
             await respondQueueRead(h, 3, {idle_remaining:0});
@@ -1373,19 +1376,19 @@ for (const [name, selector, endpoint, initial, fresh] of [
 test('overlapping successful actions coalesce per read and a later action drains again', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true, deferActions:true}), clock = queueClock(h);
     await respondQueueRead(h, 0, {});
-    h.shadow.querySelector('[data-toggle]').click();
-    for (let i = 0; i < 3; i++) h.shadow.querySelector('[data-pause]').click();
+    h.open();
+    for (let i = 0; i < 3; i++) h.q('[data-pause]').click();
     await h.settle();
     for (const index of [2, 0, 1]) await respondAction(h, index);
     assert.equal(queueReads(h).length, 2, 'actions must not run concurrent queue reads');
     await respondQueueRead(h, 1, {note:'Stale first read'});
     assert.equal(queueReads(h).length, 3, 'three completed actions need only one fresh read');
-    h.shadow.querySelector('[data-pause]').click(); await h.settle();
+    h.q('[data-pause]').click(); await h.settle();
     await respondAction(h, 3);
     await respondQueueRead(h, 2, {note:'Stale second read'});
     assert.equal(queueReads(h).length, 4, 'an action during the drain still needs a later read');
     await respondQueueRead(h, 3, {paused:true});
-    assert.equal(h.shadow.querySelector('[data-message]').textContent, 'Queue saved and paused.');
+    assert.equal(h.q('[data-message]').textContent, 'Queue saved and paused.');
     assert.deepEqual(clock.delays(), []);
     assert.equal(h.downloads.length, 0);
 });
@@ -1393,7 +1396,7 @@ test('overlapping successful actions coalesce per read and a later action drains
 test('ordinary overlapping observations do not request a trailing refresh', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true}), clock = queueClock(h);
     await respondQueueRead(h, 0, {});
-    h.shadow.querySelector('[data-toggle]').click();
+    h.open();
     for (let i = 0; i < 3; i++) h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
     await respondQueueRead(h, 1, {});
     assert.equal(queueReads(h).length, 2);
@@ -1405,13 +1408,13 @@ for (const kind of ['network', 'timeout', 'http']) {
     test(`failed ${kind} action does not queue a refresh or retry the mutation`, async t => {
         const h = setup(t, sharedStorage(), {deferJobs:true, deferActions:true}), clock = queueClock(h);
         await respondQueueRead(h, 0, {});
-        h.shadow.querySelector('[data-toggle]').click();
-        h.shadow.querySelector('[data-pause]').click(); await h.settle();
+        h.open();
+        h.q('[data-pause]').click(); await h.settle();
         const request = actionPosts(h)[0];
         if (kind === 'http') await respondAction(h, 0, 503);
         else { request[kind === 'timeout' ? 'ontimeout' : 'onerror'](); await h.settle(); }
-        assert.match(h.shadow.querySelector('[data-message]').textContent, /Action refused|Helper asleep|Helper did not respond/);
-        assert.equal(h.shadow.querySelector('[data-toggle]').textContent, 'Downloads !');
+        assert.match(h.q('[data-message]').textContent, /Action refused|Helper asleep|Helper did not respond/);
+        assert.equal(h.q('[data-toggle]').textContent, 'Downloads !');
         await respondQueueRead(h, 1, {});
         assert.equal(queueReads(h).length, 2, 'failed actions do not invalidate the outstanding read');
         assert.deepEqual(clock.delays(), []);
@@ -1423,14 +1426,14 @@ for (const kind of ['network', 'timeout', 'http']) {
 test('a failed action cannot cancel a successful action awaiting fresh status', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true, deferActions:true}), clock = queueClock(h);
     await respondQueueRead(h, 0, {});
-    h.shadow.querySelector('[data-toggle]').click();
-    h.shadow.querySelector('[data-pause]').click(); h.shadow.querySelector('[data-connect]').click();
+    h.open();
+    h.q('[data-pause]').click(); h.q('[data-connect]').click();
     await h.settle();
     await respondAction(h, 0); await respondAction(h, 1, 503);
     await respondQueueRead(h, 1, {});
     assert.equal(queueReads(h).length, 3);
     await respondQueueRead(h, 2, {paused:true});
-    assert.equal(h.shadow.querySelector('[data-pause]').textContent, 'Resume queue');
+    assert.equal(h.q('[data-pause]').textContent, 'Resume queue');
     assert.deepEqual(clock.delays(), []);
 });
 
@@ -1438,9 +1441,9 @@ for (const kind of ['network', 'timeout', 'http', 'malformed']) {
     test(`action refresh survives ${kind} read failures, recovers, and returns to idle`, async t => {
         const h = setup(t, sharedStorage(), {deferJobs:true}), clock = queueClock(h);
         await respondQueueRead(h, 0, {});
-        h.shadow.querySelector('[data-toggle]').click();
-        h.shadow.querySelector('[data-pause]').click(); await h.settle();
-        h.shadow.querySelector('[data-close]').click();
+        h.open();
+        h.q('[data-pause]').click(); await h.settle();
+        h.close();
         async function fail(index) {
             const request = queueReads(h)[index];
             if (kind === 'network') request.onerror();
@@ -1457,8 +1460,8 @@ for (const kind of ['network', 'timeout', 'http', 'malformed']) {
         assert.deepEqual(clock.delays(), [3000]);
         await clock.tick(3000);
         await respondQueueRead(h, 4, {paused:true, idle_remaining:180});
-        assert.equal(h.shadow.querySelector('[data-pause]').textContent, 'Resume queue');
-        assert.equal(h.shadow.querySelector('[data-pairing-status]').textContent, 'Connected to local helper');
+        assert.equal(h.q('[data-pause]').textContent, 'Resume queue');
+        assert.equal(h.q('[data-pairing-status]').textContent, 'Connected to local helper');
         assert.deepEqual(clock.delays(), [], 'an idle collapsed helper gets no further requests');
         assert.equal(actionPosts(h).length, 1, 'recovery never repeats the action');
         assert.equal(h.downloads.length, 0);
@@ -1468,7 +1471,7 @@ for (const kind of ['network', 'timeout', 'http', 'malformed']) {
 test('action refresh retries stop after four attempts and a later action can recover', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true}), clock = queueClock(h);
     await respondQueueRead(h, 0, {});
-    h.shadow.querySelector('[data-pause]').click(); await h.settle();
+    h.q('[data-pause]').click(); await h.settle();
     queueReads(h)[1].onerror(); await h.settle();
     let index = 2;
     for (const delay of [1500, 3000, 6000, 12000]) {
@@ -1482,7 +1485,7 @@ test('action refresh retries stop after four attempts and a later action can rec
     h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow', {persisted:true}));
     await h.settle();
     assert.equal(queueReads(h).length, 6, 'restoration does not replenish exhausted action retries');
-    h.shadow.querySelector('[data-pause]').click(); await h.settle();
+    h.q('[data-pause]').click(); await h.settle();
     queueReads(h)[6].onerror(); await h.settle();
     assert.deepEqual(clock.delays(), [1500], 'a new successful action gets its own bounded refresh budget');
     await clock.tick(1500); await respondQueueRead(h, 7, {paused:true});
@@ -1496,11 +1499,11 @@ test('remote acknowledgment survives a stale action response and a fresh failure
     const a = setup(t, storage), b = setup(t, storage, {deferJobs:true}), clock = queueClock(b);
     await showFailures(a, [failure('same', 100)]);
     await respondQueueRead(b, 0, {jobs:[failure('same', 100)]});
-    b.shadow.querySelector('[data-toggle]').click();
-    b.shadow.querySelector('[data-history-jobs] button').click(); await b.settle();
-    b.shadow.querySelector('[data-close]').click();
+    b.open();
+    b.q('[data-history-jobs] button').click(); await b.settle();
+    b.close();
     reviewHistory(a); storage.flush();
-    const button = b.shadow.querySelector('[data-toggle]');
+    const button = b.q('[data-toggle]');
     await respondQueueRead(b, 1, {jobs:[failure('same', 120)]});
     assert.equal(button.classList.contains('needs-attention'), false, 'a superseded response cannot raise stale failure attention');
     await respondQueueRead(b, 2, {jobs:[failure('same', 130)]});
@@ -1512,14 +1515,14 @@ test('remote acknowledgment survives a stale action response and a fresh failure
 
 test('discovery of active work follows progress even after reloading a collapsed tab', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true});
-    const clock = queueClock(h), button = h.shadow.querySelector('[data-toggle]');
+    const clock = queueClock(h), button = h.q('[data-toggle]');
     await respondQueue(h, 0, {active:true, current_count:2, jobs:[{id:'work', title:'Discovered work', state:'downloading'}]});
-    assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Discovered work/);
+    assert.match(h.q('[data-jobs]').textContent, /Discovered work/);
     assert.equal(button.textContent, 'Downloads · 2');
-    assert.equal(h.shadow.querySelector('[data-pairing-status]').textContent, 'Connected to local helper');
+    assert.equal(h.q('[data-pairing-status]').textContent, 'Connected to local helper');
     assert.deepEqual(clock.delays(), [1500]);
     assert.equal(h.requests.length, 1);
-    button.click(); h.shadow.querySelector('[data-close]').click();
+    button.click(); h.close();
     h.requests[1].onerror(); await h.settle();
     assert.deepEqual(clock.delays(), [1500], 'accepted discovery can establish active work for recovery');
     assertQueueReadsOnly(h);
@@ -1528,23 +1531,23 @@ test('discovery of active work follows progress even after reloading a collapsed
 for (const startupFirst of [true, false]) {
     test(`startup discovery ${startupFirst ? 'before' : 'after'} the foreground response preserves the latest idle queue`, async t => {
         const h = setup(t, sharedStorage({[ALERTS_SINCE_KEY]:50}), {deferJobs:true});
-        const clock = queueClock(h), button = h.shadow.querySelector('[data-toggle]');
-        button.click(); h.shadow.querySelector('[data-close]').click();
+        const clock = queueClock(h), button = h.q('[data-toggle]');
+        button.click(); h.close();
         assert.equal(h.requests.length, 2);
         const startup = {active:true, current_count:8, jobs:[{id:'old', title:'Old work', state:'downloading'}]};
         const foreground = {idle_remaining:0, current_count:0, history_count:7, retryable_count:1,
             jobs:[failure('Latest failure', 100)]};
         if (startupFirst) {
             await respondQueue(h, 0, startup);
-            assert.doesNotMatch(h.shadow.querySelector('[data-jobs]').textContent, /Old work/,
+            assert.doesNotMatch(h.q('[data-jobs]').textContent, /Old work/,
                 'starting the foreground request immediately supersedes discovery');
         }
         await respondQueue(h, 1, foreground);
         if (!startupFirst) await respondQueue(h, 0, startup);
-        assert.equal(h.shadow.querySelector('[data-jobs]').textContent, 'No current downloads.');
-        assert.match(h.shadow.querySelector('[data-history-jobs]').textContent, /Latest failure/);
-        assert.equal(h.shadow.querySelector('[data-history-title]').textContent, 'History · latest 1 of 7');
-        assert.equal(h.shadow.querySelector('[data-retry-failed]').textContent, 'Retry failed jobs (1)');
+        assert.equal(h.q('[data-jobs]').textContent, 'No current downloads.');
+        assert.match(h.q('[data-history-jobs]').textContent, /Latest failure/);
+        assert.equal(h.q('[data-history-title]').textContent, 'History · latest 1 of 7');
+        assert.equal(h.q('[data-retry-failed]').textContent, 'Retry failed jobs (1)');
         assert.equal(button.textContent, 'Downloads · 1 to check');
         assert.equal(button.classList.contains('needs-attention'), true);
         assert.deepEqual(clock.delays(), []);
@@ -1556,12 +1559,12 @@ for (const startupFirst of [true, false]) {
 
 test('late startup idle data cannot replace active counts or prevent recovery and later failure attention', async t => {
     const h = setup(t, sharedStorage({[ALERTS_SINCE_KEY]:50}), {deferJobs:true});
-    const clock = queueClock(h), button = h.shadow.querySelector('[data-toggle]');
-    button.click(); h.shadow.querySelector('[data-close]').click();
+    const clock = queueClock(h), button = h.q('[data-toggle]');
+    button.click(); h.close();
     await respondQueue(h, 1, {active:true, current_count:3, jobs:[{id:'work', title:'Current work', state:'processing'}]});
     await respondQueue(h, 0, {jobs:[failure('Old failure', 90)]});
-    assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Current work/);
-    assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Showing 1 of 3 current jobs/);
+    assert.match(h.q('[data-jobs]').textContent, /Current work/);
+    assert.match(h.q('[data-jobs]').textContent, /Showing 1 of 3 current jobs/);
     assert.equal(button.textContent, 'Downloads · 3');
     assert.equal(button.classList.contains('needs-attention'), false);
     assert.deepEqual(clock.delays(), [1500]);
@@ -1578,17 +1581,17 @@ test('late startup idle data cannot replace active counts or prevent recovery an
 for (const kind of ['network', 'timeout', 'http', 'pairing']) {
     test(`late startup ${kind} failure cannot regress a successful foreground status`, async t => {
         const h = setup(t, sharedStorage(), {deferJobs:true});
-        const clock = queueClock(h), button = h.shadow.querySelector('[data-toggle]');
-        button.click(); h.shadow.querySelector('[data-close]').click();
+        const clock = queueClock(h), button = h.q('[data-toggle]');
+        button.click(); h.close();
         await respondQueue(h, 1, {active:true, current_count:2, jobs:[{id:'work', title:'Current work', state:'downloading'}]});
         const startup = h.requests[0];
         if (kind === 'network') startup.onerror();
         else if (kind === 'timeout') startup.ontimeout();
         else startup.onload({status:kind === 'pairing' ? 403 : 503, responseText:JSON.stringify({error:'Late startup failure'})});
         await h.settle();
-        assert.equal(h.shadow.querySelector('[data-pairing-status]').textContent, 'Connected to local helper');
-        assert.equal(h.shadow.querySelector('[data-auto-pair]').hidden, true);
-        assert.match(h.shadow.querySelector('[data-message]').textContent, /Working/);
+        assert.equal(h.q('[data-pairing-status]').textContent, 'Connected to local helper');
+        assert.equal(h.q('[data-auto-pair]').hidden, true);
+        assert.match(h.q('[data-message]').textContent, /Working/);
         assert.equal(button.textContent, 'Downloads · 2');
         assert.equal(button.classList.contains('needs-attention'), false);
         assert.deepEqual(clock.delays(), [1500]);
@@ -1602,21 +1605,21 @@ for (const kind of ['network', 'timeout', 'http', 'pairing']) {
 
 test('late startup success cannot erase a foreground failure and explicit polling can recover', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true});
-    const clock = queueClock(h), button = h.shadow.querySelector('[data-toggle]');
-    button.click(); h.shadow.querySelector('[data-close]').click();
+    const clock = queueClock(h), button = h.q('[data-toggle]');
+    button.click(); h.close();
     h.requests[1].onerror(); await h.settle();
     await respondQueue(h, 0, {active:true, current_count:4, jobs:[{id:'old', title:'Old work', state:'downloading'}]});
-    assert.match(h.shadow.querySelector('[data-pairing-status]').textContent, /helper asleep or unavailable/);
-    assert.match(h.shadow.querySelector('[data-message]').textContent, /Helper asleep or unavailable/);
-    assert.doesNotMatch(h.shadow.querySelector('[data-jobs]').textContent, /Old work/);
+    assert.match(h.q('[data-pairing-status]').textContent, /helper asleep or unavailable/);
+    assert.match(h.q('[data-message]').textContent, /Helper asleep or unavailable/);
+    assert.doesNotMatch(h.q('[data-jobs]').textContent, /Old work/);
     assert.equal(button.textContent, 'Downloads');
     assert.deepEqual(clock.delays(), []);
     h.w.document.dispatchEvent(new h.w.Event('visibilitychange')); await h.settle();
     assert.equal(h.requests.length, 2, 'unknown active work does not grant automatic retries');
     button.click();
     await respondQueue(h, 2, {active:true, jobs:[{id:'new', title:'Recovered work', state:'processing'}]});
-    assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Recovered work/);
-    assert.equal(h.shadow.querySelector('[data-pairing-status]').textContent, 'Connected to local helper');
+    assert.match(h.q('[data-jobs]').textContent, /Recovered work/);
+    assert.equal(h.q('[data-pairing-status]').textContent, 'Connected to local helper');
     assert.deepEqual(clock.delays(), [1500]);
     assertQueueReadsOnly(h);
 });
@@ -1624,10 +1627,10 @@ test('late startup success cannot erase a foreground failure and explicit pollin
 for (const kind of ['network', 'timeout', 'http']) {
     test(`transient ${kind} failure recovers collapsed active observation and later failure attention`, async t => {
         const h = setup(t); await h.settle(); const clock = queueClock(h);
-        const button = h.shadow.querySelector('[data-toggle]');
+        const button = h.q('[data-toggle]');
         // Unpaused queued work also warrants recovery without snapshot.active.
         h.setSnapshot({active:kind !== 'http', jobs:[{id:'work', state:kind === 'http' ? 'queued' : 'downloading', title:'Track'}]});
-        button.click(); await h.settle(); h.shadow.querySelector('[data-close]').click();
+        button.click(); await h.settle(); h.close();
         const recover = failQueueRequests(h, kind), before = h.requests.length;
         await clock.tick(1500);
         assert.equal(h.requests.length, before + 1);
@@ -1639,7 +1642,7 @@ for (const kind of ['network', 'timeout', 'http']) {
         assert.deepEqual(clock.delays(), [1500]);
         h.setSnapshot({active:false, idle_remaining:180, jobs:[failure('work', Date.now()/1000 + 1)]});
         await clock.tick(1500);
-        assert.equal(h.shadow.querySelector('[data-panel]').hidden, true);
+        assert.equal(h.q('[data-panel]').hidden, true);
         assert.equal(button.classList.contains('needs-attention'), true);
         assert.match(button.textContent, /1 to check/);
         assert.deepEqual(clock.delays(), [], 'a fresh idle snapshot ends collapsed observation');
@@ -1649,9 +1652,9 @@ for (const kind of ['network', 'timeout', 'http']) {
 
 test('active recovery backs off, resets after success, and stops after four failed retries', async t => {
     const h = setup(t); await h.settle(); const clock = queueClock(h);
-    const button = h.shadow.querySelector('[data-toggle]');
+    const button = h.q('[data-toggle]');
     h.setSnapshot({active:true, jobs:[{id:'work', state:'processing', title:'Track'}]});
-    button.click(); await h.settle(); h.shadow.querySelector('[data-close]').click();
+    button.click(); await h.settle(); h.close();
     const recover = failQueueRequests(h);
     await clock.tick(1500); await clock.tick(1500);
     assert.deepEqual(clock.delays(), [3000]);
@@ -1680,11 +1683,11 @@ for (const state of ['idle', 'paused', 'waiting_venus']) {
         const h = setup(t); await h.settle(); const clock = queueClock(h);
         h.setSnapshot({active:false, paused:state === 'paused', idle_remaining:180,
             jobs:state === 'idle' ? [] : [{id:'work', title:'Track', state:state === 'paused' ? 'queued' : state}]});
-        h.shadow.querySelector('[data-toggle]').click(); await h.settle();
+        h.open(); await h.settle();
         assert.deepEqual(clock.delays(), [1000, 10000]);
         failQueueRequests(h); await clock.tick(10000);
         assert.deepEqual(clock.delays(), [], 'an idle deadline does not grant active-work retries');
-        h.shadow.querySelector('[data-close]').click();
+        h.close();
         const before = h.requests.length;
         h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
         await h.settle(); assert.equal(h.requests.length, before);
@@ -1695,7 +1698,7 @@ for (const state of ['idle', 'paused', 'waiting_venus']) {
 test('an unavailable helper with no known active work is not retried', async t => {
     const h = setup(t); await h.settle(); const clock = queueClock(h);
     failQueueRequests(h);
-    h.shadow.querySelector('[data-toggle]').click(); await h.settle();
+    h.open(); await h.settle();
     assert.deepEqual(clock.delays(), []);
     assertQueueReadsOnly(h);
 });
@@ -1704,11 +1707,11 @@ test('cross-tab acknowledgment during an outage survives recovery and a later fa
     const storage = sharedStorage({[ALERTS_SINCE_KEY]:50});
     const a = setup(t, storage), b = setup(t, storage);
     await Promise.all([a.settle(), b.settle()]);
-    const clock = queueClock(b), button = b.shadow.querySelector('[data-toggle]');
+    const clock = queueClock(b), button = b.q('[data-toggle]');
     await showFailures(a, [failure('same', 120)]);
     b.setSnapshot({active:true});
     await showFailures(b, [failure('same', 100), {id:'work', title:'Track', state:'downloading'}]);
-    b.shadow.querySelector('[data-close]').click();
+    b.close();
     const recover = failQueueRequests(b);
     await clock.tick(1500);
     const before = b.requests.length;
@@ -1745,10 +1748,10 @@ for (const lifecycle of ['visibility', 'bfcache']) {
             const h = setup(t, sharedStorage(), {deferJobs:true, deferActions:true}), clock = queueClock(h);
             await respondQueueRead(h, 0, {});
             if (pendingRead) {
-                h.shadow.querySelector('[data-toggle]').click();
-                h.shadow.querySelector('[data-close]').click();
+                h.open();
+                h.close();
             }
-            h.shadow.querySelector('[data-pause]').click(); await h.settle();
+            h.q('[data-pause]').click(); await h.settle();
             suspend(h);
             await respondAction(h, 0);
             if (pendingRead) await respondQueueRead(h, 1, {idle_remaining:0});
@@ -1764,7 +1767,7 @@ for (const lifecycle of ['visibility', 'bfcache']) {
             assert.deepEqual(clock.delays(), [3000], 'restoration must not reset action recovery attempts');
             await clock.tick(3000);
             await respondQueueRead(h, before + 2, {paused:true, idle_remaining:180});
-            assert.equal(h.shadow.querySelector('[data-pause]').textContent, 'Resume queue');
+            assert.equal(h.q('[data-pause]').textContent, 'Resume queue');
             assert.deepEqual(clock.delays(), []);
             suspend(h); restore(h); await h.settle();
             assert.equal(queueReads(h).length, before + 3, 'idle restoration does not restart polling');
@@ -1775,12 +1778,12 @@ for (const lifecycle of ['visibility', 'bfcache']) {
 
     test(`${lifecycle}: late startup discovery cannot replace active state while suspended`, async t => {
         const h = setup(t, sharedStorage({[ALERTS_SINCE_KEY]:50}), {deferJobs:true});
-        const clock = queueClock(h), button = h.shadow.querySelector('[data-toggle]');
-        button.click(); h.shadow.querySelector('[data-close]').click();
+        const clock = queueClock(h), button = h.q('[data-toggle]');
+        button.click(); h.close();
         await respondQueue(h, 1, {active:true, jobs:[{id:'work', title:'Current work', state:'downloading'}]});
         suspend(h);
         await respondQueue(h, 0, {idle_remaining:180, jobs:[failure('Old failure', 90)]});
-        assert.match(h.shadow.querySelector('[data-jobs]').textContent, /Current work/);
+        assert.match(h.q('[data-jobs]').textContent, /Current work/);
         assert.equal(button.classList.contains('needs-attention'), false);
         assert.deepEqual(clock.delays(), []);
         restore(h); restore(h); await h.settle();
@@ -1798,8 +1801,8 @@ for (const lifecycle of ['visibility', 'bfcache']) {
     test(`${lifecycle}: pending retries suspend and restoration preserves their bounded budget`, async t => {
         const h = setup(t); await h.settle(); const clock = queueClock(h);
         h.setSnapshot({active:true, jobs:[{id:'work', state:'downloading', title:'Track'}]});
-        h.shadow.querySelector('[data-toggle]').click(); await h.settle();
-        h.shadow.querySelector('[data-close]').click();
+        h.open(); await h.settle();
+        h.close();
         failQueueRequests(h);
         await clock.tick(1500); await clock.tick(1500);
         assert.deepEqual(clock.delays(), [3000]);
@@ -1822,11 +1825,11 @@ for (const lifecycle of ['visibility', 'bfcache']) {
         const storage = sharedStorage({[ALERTS_SINCE_KEY]:50});
         const a = setup(t, storage), b = setup(t, storage);
         await Promise.all([a.settle(), b.settle()]);
-        const clock = queueClock(b), button = b.shadow.querySelector('[data-toggle]');
+        const clock = queueClock(b), button = b.q('[data-toggle]');
         await showFailures(a, [failure('same', 100)]);
         b.setSnapshot({active:true});
         await showFailures(b, [failure('same', 100), {id:'work', title:'Track', state:'downloading'}]);
-        b.shadow.querySelector('[data-close]').click();
+        b.close();
         assert.equal(button.classList.contains('needs-attention'), true);
         assert.deepEqual(clock.delays(), [1500]);
 
@@ -1840,7 +1843,7 @@ for (const lifecycle of ['visibility', 'bfcache']) {
 
         restore(b); await b.settle();
         assert.equal(b.requests.length, requests + 1);
-        assert.equal(b.shadow.querySelector('[data-panel]').hidden, true);
+        assert.equal(b.q('[data-panel]').hidden, true);
         assert.equal(button.classList.contains('needs-attention'), false);
         assert.deepEqual(clock.delays(), [1500]);
         b.setSnapshot({active:false, idle_remaining:180, jobs:[failure('same', 120)]});
@@ -1857,11 +1860,11 @@ for (const lifecycle of ['visibility', 'bfcache']) {
         const storage = sharedStorage({[ALERTS_SINCE_KEY]:50});
         const a = setup(t, storage), b = setup(t, storage);
         await Promise.all([a.settle(), b.settle()]);
-        const clock = queueClock(b), button = b.shadow.querySelector('[data-toggle]');
+        const clock = queueClock(b), button = b.q('[data-toggle]');
         await showFailures(a, [failure('same', 120)]);
         b.setSnapshot({active:true});
         await showFailures(b, [failure('same', 100)]);
-        b.shadow.querySelector('[data-close]').click();
+        b.close();
         suspend(b);
         // BFCache may defer value-change delivery until after restoration.
         reviewHistory(a);
@@ -1898,9 +1901,9 @@ for (const lifecycle of ['visibility', 'bfcache']) {
 
     test(`${lifecycle}: collapsed active observation resumes and reports a later failure`, async t => {
         const h=setup(t);await h.settle();const clock=queueClock(h);
-        const button=h.shadow.querySelector('[data-toggle]');
+        const button=h.q('[data-toggle]');
         h.setSnapshot({active:true,jobs:[{id:'a',state:'downloading',title:'Track'}]});
-        button.click();await h.settle();h.shadow.querySelector('[data-close]').click();
+        button.click();await h.settle();h.close();
         assert.deepEqual(clock.delays(),[1500]);
         const hiddenRequests=h.requests.length;
         suspend(h);await h.settle();
@@ -1910,7 +1913,7 @@ for (const lifecycle of ['visibility', 'bfcache']) {
         assert.deepEqual(clock.delays(),[]);assert.equal(h.requests.length,hiddenRequests);
         const before=h.requests.length;
         restore(h);await h.settle();assert.equal(h.requests.length,before+1);
-        assert.equal(h.shadow.querySelector('[data-panel]').hidden,true);
+        assert.equal(h.q('[data-panel]').hidden,true);
         assert.deepEqual(clock.delays(),[1500]);
         h.setSnapshot({active:false,idle_remaining:180,jobs:[{id:'a',state:'failed',title:'Track',error:'fixture',updated:Date.now()/1000+1}]});
         await clock.tick(1500);
@@ -1928,8 +1931,8 @@ for (const lifecycle of ['visibility', 'bfcache']) {
         const h=setup(t);await h.settle();const clock=queueClock(h);
         let pending;
         h.w.GM_xmlhttpRequest=request=>{h.requests.push(request);pending=request;};
-        h.shadow.querySelector('[data-toggle]').click();
-        h.shadow.querySelector('[data-close]').click();suspend(h);
+        h.open();
+        h.close();suspend(h);
         // Queued, unpaused work also counts, even without snapshot.active.
         pending.onload({status:200,responseText:JSON.stringify({active:false,paused:false,jobs:[{id:'a',state:'queued',title:'Track'}]})});
         await h.settle();assert.deepEqual(clock.delays(),[]);
@@ -1945,14 +1948,14 @@ for (const lifecycle of ['visibility', 'bfcache']) {
         restore(h);restore(h);await h.settle();assert.equal(h.requests.length,unavailable+1);
         pending.onload({status:200,responseText:JSON.stringify({active:false,paused:false,jobs:[failure('a',Date.now()/1000+1)]})});
         await h.settle();assert.deepEqual(clock.delays(),[]);
-        assert.equal(h.shadow.querySelector('[data-toggle]').classList.contains('needs-attention'),true);
+        assert.equal(h.q('[data-toggle]').classList.contains('needs-attention'),true);
         assert(h.requests.every(r=>r.method==='GET'));assert.equal(h.downloads.length,0);
     });
 
     test(`${lifecycle}: open idle countdown resumes at the existing cadence`, async t => {
         const h=setup(t);await h.settle();const clock=queueClock(h);
         h.setSnapshot({idle_remaining:180});
-        h.shadow.querySelector('[data-toggle]').click();await h.settle();
+        h.open();await h.settle();
         assert.deepEqual(clock.delays(),[1000,10000]);
         suspend(h);assert.deepEqual(clock.delays(),[]);
         restore(h);await h.settle();assert.deepEqual(clock.delays(),[1000,10000]);
@@ -1966,8 +1969,8 @@ for (const lifecycle of ['visibility', 'bfcache']) {
     test(`${lifecycle}: collapsed paused work stays idle`, async t => {
         const h=setup(t);await h.settle();const clock=queueClock(h);
         h.setSnapshot({active:false,paused:true,jobs:[{id:'a',state:'queued',title:'Track'}]});
-        h.shadow.querySelector('[data-toggle]').click();await h.settle();
-        h.shadow.querySelector('[data-close]').click();
+        h.open();await h.settle();
+        h.close();
         const before=h.requests.length;
         suspend(h);restore(h);await h.settle();
         assert.equal(h.requests.length,before);assert.deepEqual(clock.delays(),[]);
@@ -1978,7 +1981,7 @@ test('first submission checks helper health once when the initial snapshot is un
     const h = setup(t);
     await h.settle();
     h.w.GM_xmlhttpRequest = request => request.onerror();
-    h.shadow.querySelector('[data-toggle]').click();
+    h.open();
     await h.settle();
     h.w.GM_xmlhttpRequest = request => {
         h.requests.push(request);
