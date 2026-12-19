@@ -198,6 +198,40 @@ test('separate controls for one release share a 1.5 second debounce', t => {
     assert.equal(second.disabled, true);
 });
 
+test('a late failure preserves a newer duplicate-click guard but its own failure permits retry', async t => {
+    const w = linksPage(t, Array(3).fill('/track/example/123'));
+    const [first, second, third] = w.document.querySelectorAll('main button');
+    const posts = [];
+    let now = 1000;
+    w.Date.now = () => now;
+    w.BEATPORTDL_CONFIG.getHelperToken = () => 'a'.repeat(64);
+    w.GM_xmlhttpRequest = request => {
+        if (request.url.endsWith('/health')) request.onload({status:200, responseText:'{}'});
+        else if (request.method === 'POST' && request.url.endsWith('/jobs')) posts.push(request);
+        else assert.fail('Unexpected request');
+    };
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    first.click();
+    await settle();
+    now += 1500;
+    second.click();
+    await settle();
+    assert.equal(posts.length, 2);
+
+    now++;
+    posts[0].onerror();
+    await settle();
+    third.click();
+    await settle();
+    assert.equal(posts.length, 2, 'the older failure cannot clear the second request’s guard');
+
+    posts[1].onerror();
+    await settle();
+    third.click();
+    await settle();
+    assert.equal(posts.length, 3, 'the current failure releases the guard immediately');
+});
+
 test('stale buttons are replaced once, including duplicates', async t => {
     const w = page(t, '<main><a href="/track/test/1">Track</a><button class="tm-beatportdl-local-icon" data-tm-beatport-core-version="1.7.0"></button><button class="tm-beatportdl-local-icon"></button></main>');
     const old = w.document.querySelector('button');

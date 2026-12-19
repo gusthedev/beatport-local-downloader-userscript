@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.5
+// @version      2.1.6
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.5';
+    const CORE_VERSION = '2.1.6';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -594,13 +594,14 @@
 
     function claimJob(key) {
         const now = Date.now();
-        const lastQueued = recentJobs.get(key);
-        if (lastQueued !== undefined && now - lastQueued < JOB_DEBOUNCE_MS) return false;
-        recentJobs.set(key, now);
-        for (const [oldKey, queuedAt] of recentJobs) {
-            if (now - queuedAt > JOB_DEBOUNCE_MS * 4) recentJobs.delete(oldKey);
+        const last = recentJobs.get(key);
+        if (last && now - last.queuedAt < JOB_DEBOUNCE_MS) return null;
+        const claim = {queuedAt:now};
+        recentJobs.set(key, claim);
+        for (const [oldKey, old] of recentJobs) {
+            if (now - old.queuedAt > JOB_DEBOUNCE_MS * 4) recentJobs.delete(oldKey);
         }
-        return true;
+        return claim;
     }
 
     function revokeObjectUrl(objectUrl) {
@@ -621,7 +622,9 @@
     function submitDownloadJob(media, icon, mode, force) {
         const id = mediaKey(media);
         const key = id + ':' + mode;
-        if (icon.disabled || !claimJob(key)) return;
+        if (icon.disabled) return;
+        const claim = claimJob(key);
+        if (!claim) return;
         icon.disabled = true;
         icon._sending = media;
         queueMessage('Sending request…');
@@ -640,7 +643,8 @@
             showStatus(message + ' · ' + target);
             refreshQueueAfterAction();
         }).catch(error => {
-            recentJobs.delete(key);
+            // Another control can claim the same item after the debounce window.
+            if (recentJobs.get(key) === claim) recentJobs.delete(key);
             if (icon._sending === media) {
                 icon._sending = null;
                 setFeedback(icon, false);
@@ -1280,7 +1284,11 @@
         }
         try {
             const saved = readInstall();
-            if (newerInstallation(saved, runningLoader) !== saved) GM_setValue(installedKey, runningLoader);
+            // If install dates cannot order two versions, trust a fresh startup
+            // over historical storage. Resuming an old tab never writes here.
+            const undatedChange = saved && saved.version !== runningLoader.version &&
+                (!saved.lastModified || !runningLoader.lastModified || saved.lastModified === runningLoader.lastModified);
+            if (undatedChange || newerInstallation(saved, runningLoader) !== saved) GM_setValue(installedKey, runningLoader);
             for (const key of [installedKey,releaseKey]) GM_addValueChangeListener(key, render);
         } catch { /* Optional status hints must never block offline startup. */ }
         checkLoaderOnOpen = () => check(false);
