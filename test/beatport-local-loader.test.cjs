@@ -47,6 +47,7 @@ function runLoader({ storageValues = {}, storage = new Map(Object.entries(storag
     const requests = [];
     const menus = new Map();
     const alerts = [];
+    const listeners = new Map();
     let syntaxChecks = 0;
     const context = {
         Function: function (source) { syntaxChecks++; return new Function(source); },
@@ -60,6 +61,7 @@ function runLoader({ storageValues = {}, storage = new Map(Object.entries(storag
         GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) : fallback,
         GM_setValue: (key, value) => storage.set(key, value),
         GM_deleteValue: (key) => storage.delete(key),
+        GM_addValueChangeListener: (key, fn) => listeners.set(key, fn),
         GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
         GM_setClipboard() {},
         GM_xmlhttpRequest(request) {
@@ -73,7 +75,7 @@ function runLoader({ storageValues = {}, storage = new Map(Object.entries(storag
     if (version) context.GM_info = {script:{version}};
     vm.runInNewContext(seed ? installerSource(seed) : loaderSource,
         context, { filename: 'beatport-local-loader.user.js' });
-    return { alerts, context, menus, requests, storage, syntaxChecks: () => syntaxChecks };
+    return { alerts, context, menus, requests, storage, listeners, syntaxChecks: () => syntaxChecks };
 }
 
 test('loader metadata permits the GitHub Contents API', () => {
@@ -408,6 +410,32 @@ test('overlapping checks prefer the newer request even if its response arrives l
     first.onload({status:200, responseText:core('1.1.0')});
     second.onload({status:200, responseText:pending});
     assert.equal(storage.get(STORAGE.source), pending);
+});
+
+test('a throttled cold tab adopts the other tab’s update without a second request or hot swap', () => {
+    const storage = new Map(), first = runLoader({storage}), second = runLoader({storage});
+    assert.equal(second.requests.length, 0);
+    const source = core('2.1.3');
+    first.requests[0].onload({status:200,responseText:source});
+    const receive = second.listeners.get(STORAGE.source);
+    receive(STORAGE.source, undefined, source, true);
+    storage.set(STORAGE.source,core('2.1.4'));
+    receive(STORAGE.source, source, storage.get(STORAGE.source), true);
+    assert.deepEqual([...second.context.__beatportCoreRuns], ['2.1.3']);
+    assert.equal(second.requests.length,0);
+});
+
+for (const status of [200,304]) test('manual check distinguishes saved and active versions on HTTP '+status, () => {
+    const storage = new Map(), first = runLoader({storage}), second = runLoader({storage});
+    const source = core('2.1.3');
+    first.requests[0].onload({status:200,responseText:source});
+    beginUpdate(second).onload({status,responseText:source});
+    assert.deepEqual([...second.context.__beatportCoreRuns],['2.1.3']);
+    const newer = core('2.1.4');
+    storage.set(STORAGE.source,newer);
+    beginUpdate(second).onload({status,responseText:newer});
+    assert.match(second.alerts.at(-1),/Cached: 2\.1\.4.*Active: 2\.1\.3.*Reload/);
+    assert.deepEqual([...second.context.__beatportCoreRuns],['2.1.3']);
 });
 
 test('concurrent cold checks start each tab once with the first cached working core', () => {

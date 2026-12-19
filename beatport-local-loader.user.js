@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local Download Loader
 // @namespace    local.beatportdl.hazel.loader
-// @version      1.6.6
+// @version      1.6.7
 // @description  Loads the shared Beatport userscript maintained on GitHub.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -58,7 +58,7 @@
     const modeListeners = new Set();
     function announceMode() { modeListeners.forEach(callback => callback()); }
     if (typeof GM_addValueChangeListener === 'function') {
-        GM_addValueChangeListener(LOCAL_ONLY_KEY, announceMode);
+        GM_addValueChangeListener(LOCAL_ONLY_KEY, (_key, _old, _value, remote) => { if (remote) announceMode(); });
     }
     globalThis.BEATPORTDL_CONFIG = Object.freeze({
         helperEnabled: true,
@@ -187,6 +187,12 @@
         window.alert(`[Beatport loader] ${message}`);
     }
 
+    function reportCurrent(source) {
+        const version = sharedCoreVersion(source);
+        if (activeSource === source) notify(`The shared core is current (${version}).`);
+        else notify(`Cached: ${version}. Active: ${activeSource ? sharedCoreVersion(activeSource) : 'none'}. Reload this tab to use the cached core.`);
+    }
+
     function cacheSharedCore(nextSource, response) {
         GM_setValue(STORAGE.source, nextSource);
 
@@ -201,6 +207,8 @@
             return;
         }
 
+        // A different tab may have filled an empty cache since this tab loaded.
+        if (manual && !activeSource) startCachedCore();
         updateInFlight = true;
         // Order overlapping checks, including two manual checks in the same millisecond.
         const attempt = Math.max(Date.now(), (Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0) + 1);
@@ -220,7 +228,7 @@
 
         function fail(message, error) {
             updateInFlight = false;
-            const suffix = activeSource || previousSource ? ' The cached core remains active.' : '';
+            const suffix = activeSource ? ' The cached core remains active.' : '';
             console.warn(`[Beatport loader] ${message}${suffix}`, error || '');
             if (manual) notify(`${message}${suffix}`);
         }
@@ -242,7 +250,7 @@
                 }
 
                 if (response.status === 304 && previousSource) {
-                    if (manual) notify(`The shared core is current (${sharedCoreVersion(previousSource)}).`);
+                    if (manual) reportCurrent(previousSource);
                     return;
                 }
                 if (response.status !== 200) {
@@ -272,11 +280,9 @@
                 cacheSharedCore(nextSource, response);
 
                 if (manual) {
-                    notify(startNow
-                        ? `Shared core ${version} was saved and started.`
-                        : changed
-                        ? `Shared core ${version} was saved. Reload the page to use it.`
-                        : `The shared core is current (${version}).`);
+                    if (startNow) notify(`Shared core ${version} was saved and started.`);
+                    else if (changed) notify(`Shared core ${version} was saved. Reload the page to use it.`);
+                    else reportCurrent(nextSource);
                 } else if (changed && previousSource) {
                     console.info(`[Beatport loader] Shared core ${version} cached for the next page load.`);
                 }
@@ -324,6 +330,13 @@
         globalThis[INSTANCE_KEY]?.showQueue?.();
     });
 
+    // First-load requests are throttled across tabs. An idle second tab
+    // should adopt the successful result without replacing a running instance.
+    if (typeof GM_addValueChangeListener === 'function') {
+        GM_addValueChangeListener(STORAGE.source, (_key, _old, value, remote) => {
+            if (remote && value && !activeSource) startCachedCore();
+        });
+    }
     startCachedCore();
 
     const lastAttempt = Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0;
