@@ -184,6 +184,58 @@ test('failed icon retries its original job without changing the default',async t
     assert(!h.requests.some(r=>r.method==='POST'&&r.url.endsWith('/jobs')));
 });
 
+for (const mode of ['local', 'library']) {
+    for (const first of ['local', 'library']) {
+        test(`dual failures retry ${mode} with ${first} first, even after reordering`, async t => {
+            const local = {id:'local-job', media_key:'track:123', mode:'local', state:'failed', error:'Timed out'};
+            const venus = {...local, id:'venus-job', mode:'library'};
+            const rows = first === 'local' ? [local, venus] : [venus, local];
+            const h = enhanced(t, {jobs:rows, issues:rows});
+            await h.settle();
+            h.q('[data-route=' + mode + ']').click();
+            const icon = h.w.document.querySelector('article button');
+            const prompts = [];
+            h.w.confirm = message => { prompts.push(message); return prompts.length === 2; };
+            icon.click();
+            h.data.jobs = [];
+            h.data.issues = [...rows].reverse();
+            h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+            await h.settle();
+            icon.click();
+            await h.settle();
+            const label = 'Retry download · ' + (mode === 'local' ? 'Local only' : 'Venus');
+            assert.deepEqual(prompts, [label + '?', label + '?']);
+            assert.ok(icon.title.startsWith(label));
+            assert.equal(icon.getAttribute('aria-label'), icon.title);
+            assert.deepEqual(actionPosts(h).map(r => [new URL(r.url).pathname, JSON.parse(r.data)]),
+                [['/retry', {id:mode === 'local' ? local.id : venus.id}]]);
+        });
+    }
+}
+
+test('dual failures follow destination changes offline and fall back to the remaining failure', async t => {
+    const local = {id:'local-job', media_key:'track:123', mode:'local', state:'failed', error:'Timed out'};
+    const transfer = {...local, id:'transfer', mode:'library', state:'waiting_venus'};
+    const h = enhanced(t, {jobs:[transfer], issues:[local, transfer]});
+    await h.settle();
+    const icon = h.w.document.querySelector('article button');
+    assert.match(icon.title, /^Retry transfer · Venus/);
+    const restore = failQueueRequests(h);
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    h.w.BEATPORTDL_CONFIG.setLocalOnly(true);
+    assert.match(icon.title, /^Retry download · Local only/);
+    h.w.BEATPORTDL_CONFIG.setLocalOnly(false);
+    assert.match(icon.title, /^Retry transfer · Venus/);
+    restore();
+    h.data.jobs = [];
+    h.data.issues = [local];
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    assert.match(icon.title, /^Retry download · Local only/);
+    assert.equal(h.w.BEATPORTDL_CONFIG.localOnly, false);
+});
+
 for (const state of ['failed','waiting_venus']) {
     test(`failed icon retains its original ${state} retry target after a status outage`, async t => {
         const issue = {id:'original',media_key:'track:123',mode:'local',state,error:'Fixture failure'};

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.7
+// @version      2.1.8
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.7';
+    const CORE_VERSION = '2.1.8';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -151,18 +151,38 @@
         return typeof GM_getValue === 'function' ? Number(GM_getValue(DEST_PREFIX + key, 0)) & 3 : 0;
     }
 
+    function retryTarget(entry) {
+        if (!entry) return;
+        return loaderConfig.localOnly ? entry.local || entry.library : entry.library || entry.local;
+    }
+
+    function retryLabel(issue) {
+        const route = issue.mode === 'local' ? 'Local only' : 'Venus';
+        return (issue.state === 'waiting_venus' ? 'Retry transfer' : 'Retry download') + ' · ' + route;
+    }
+
     function updateJobIcons(snapshot) {
         const next = new Map();
         for (const job of [...(snapshot.jobs || []), ...(snapshot.issues || [])]) {
-            if (!job.media_key || next.has(job.media_key) || ['completed','cancelled'].includes(job.state)) continue;
+            if (!job.media_key || ['completed','cancelled'].includes(job.state)) continue;
             const state = job.error ? 'failed' : job.state;
-            // Keep the retry target with the displayed icon even if a later read goes offline.
-            next.set(job.media_key, {state, retry:state === 'failed' ? {id:job.id, mode:job.mode, state:job.state} : null});
+            const entry = next.get(job.media_key) || {state};
+            // Preserve active-job priority and the first failure per destination, even offline.
+            if (entry.state === 'failed' && state === 'failed') {
+                const mode = job.mode === 'local' ? 'local' : 'library';
+                entry[mode] ??= {id:job.id, mode, state:job.state};
+            }
+            next.set(job.media_key, entry);
         }
         const previous = jobStates;
         jobStates = next;
         for (const key of new Set([...previous.keys(), ...next.keys()])) {
-            if (previous.get(key)?.state !== next.get(key)?.state) refreshKey(key);
+            const before = previous.get(key), after = next.get(key);
+            if (before?.state !== after?.state) refreshKey(key);
+            else if (after?.state === 'failed') {
+                const oldTarget = retryTarget(before), target = retryTarget(after);
+                if (oldTarget.mode !== target.mode || oldTarget.state !== target.state) refreshKey(key);
+            }
         }
     }
     let downloadSync = null;
@@ -322,7 +342,8 @@
         icon.classList.toggle('tm-beatportdl-local-downloaded', Boolean(downloaded));
         const id = mediaKey(media);
         const flags = destinationFlags(id);
-        const state = jobStates.get(id)?.state;
+        const entry = jobStates.get(id);
+        const state = entry?.state;
         const mark = { queued:'◷', downloading:'↓', processing:'⋯', waiting_venus:'⇢', failed:'!' }[state];
         icon.dataset.job = state || '';
         icon.dataset.saved = ['', 'Local only', 'Venus', 'Local and Venus'][flags];
@@ -339,7 +360,8 @@
         const action = downloaded ? `Downloaded ${new Date(downloaded).toLocaleString()}; queue ${download} again`
             : when ? `Submitted ${new Date(when).toLocaleString()} (download not confirmed); queue ${download} again`
             : `Queue ${download}`;
-        const status = {queued:'Queued',downloading:'Downloading',processing:'Processing',waiting_venus:'Waiting for Venus',failed:'Retry · see Issues for details'}[state];
+        const status = state === 'failed' ? retryLabel(retryTarget(entry)) + ' · see Issues for details'
+            : {queued:'Queued',downloading:'Downloading',processing:'Processing',waiting_venus:'Waiting for Venus'}[state];
         icon.title = [status, icon.dataset.saved, action, 'Right-click for destination · Shift-click copies the URL'].filter(Boolean).join(' · ');
         icon.setAttribute('aria-label', icon.title);
     }
@@ -469,12 +491,10 @@
         if (event.shiftKey) return copyMediaUrl(media, icon);
         const id = mediaKey(media);
         const mode = override || (loaderConfig.localOnly ? 'local' : 'library');
-        const issue = jobStates.get(id)?.retry;
+        const issue = retryTarget(jobStates.get(id));
         if (!override && issue) {
             if (issue.id && (issue.state === 'failed' || issue.state === 'waiting_venus')) {
-                const route = issue.mode === 'local' ? 'Local only' : 'Venus';
-                const retry = issue.state === 'waiting_venus' ? 'Retry transfer' : 'Retry download';
-                if (window.confirm(retry + ' · ' + route + '?')) panelAction('/retry',{id:issue.id});
+                if (window.confirm(retryLabel(issue) + '?')) panelAction('/retry',{id:issue.id});
             } else showStatus('Open the queue to check this failed job before retrying.', false);
             return;
         }
@@ -1900,6 +1920,9 @@
                 button.setAttribute('aria-pressed', String(button.dataset.route === route));
             }
             field('toggle').dataset.destination = local ? 'Local only' : 'Venus';
+            for (const [key, entry] of jobStates) {
+                if (entry.local && entry.library) refreshKey(key);
+            }
             if (queueLastSnapshot) {
                 field('venus').hidden = field('connect').hidden = !!queueLastSnapshot.venus || (local && !queueLastSnapshot.waiting_count);
                 updateQueueAttention();
