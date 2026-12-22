@@ -213,6 +213,95 @@ for (const mode of ['local', 'library']) {
     }
 }
 
+function trackJob(mode, state, id, updated = 1) {
+    return {id, mode, state, updated, media_key:'track:123', title:'Example'};
+}
+
+for (const mode of ['local', 'library']) {
+    for (const state of ['queued', 'downloading', 'processing']) {
+        test(`${mode} ${state} never hides the other destination's retry after reordering`, async t => {
+            const active = trackJob(mode, state, 'active');
+            const failed = trackJob(mode === 'local' ? 'library' : 'local', 'failed', 'failure');
+            const h = enhanced(t, {jobs:[active, failed], issues:[failed]});
+            await h.settle();
+            const icon = h.w.document.querySelector('article button');
+            const route = mode === 'local' ? 'Venus' : 'Local only';
+            const prompts = [];
+            h.w.confirm = msg => { prompts.push(msg); return true; };
+            for (const jobs of [[active, failed], [failed, active]]) {
+                h.data.jobs = jobs;
+                h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+                await h.settle();
+                h.q('[data-route=' + mode + ']').click();
+                assert.equal(icon.dataset.job, state);
+                assert.ok(icon.title.includes(route + ': Failed'));
+                icon.click();
+                await h.settle();
+                h.q('[data-route=' + failed.mode + ']').click();
+                assert.equal(icon.textContent, '!');
+                assert.ok(icon.title.startsWith('Retry download · ' + route));
+                assert.equal(icon.title, icon.getAttribute('aria-label'));
+                icon.click();
+                await h.settle();
+            }
+            assert.deepEqual(prompts, Array(2).fill('Retry download · ' + route + '?'));
+            assert.deepEqual(actionPosts(h).map(r => [new URL(r.url).pathname, JSON.parse(r.data)]),
+                Array(2).fill(['/retry', {id:failed.id}]));
+        });
+    }
+}
+
+test('each route uses the latest failure and stable ID ties, not row order', async t => {
+    const other = trackJob('local', 'failed', 'local');
+    const old = trackJob('library', 'failed', 'z', 1);
+    const recent = trackJob('library', 'failed', 'a', 2);
+    const transfer = {...trackJob('library', 'waiting_venus', 'b', 2), error:'Transfer failed'};
+    const h = enhanced(t, {jobs:[old], issues:[other, old, recent, transfer]});
+    await h.settle();
+    const icon = h.w.document.querySelector('article button');
+    h.w.confirm = () => true;
+    for (const rows of [[old, recent, transfer], [transfer, recent, old], [{...recent,updated:3}, transfer]]) {
+        h.data.issues = [other, ...rows];
+        h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+        await h.settle();
+        icon.click();
+        await h.settle();
+    }
+    assert.deepEqual(actionPosts(h).map(r => JSON.parse(r.data).id), ['b','b','a']);
+    assert.match(icon.title, /^Retry download · Venus/);
+});
+
+test('moving a job past the preview keeps both routes, even with cached Issues', async t => {
+    const active = trackJob('local', 'queued', 'active');
+    const transfer = {...trackJob('library', 'waiting_venus', 'transfer'), error:'Transfer failed'};
+    const rows = Array.from({length:60}, (_,i) => ({...active,id:String(i),media_key:'track:' + i}));
+    const h = enhanced(t, {current_count:62, jobs:[...rows.slice(0,59), active],
+        issues_revision:'a'.repeat(64), issues:[transfer]}, path => path === '/browse' ? {jobs:[],more:false} : null);
+    await h.settle();
+    const icon = h.w.document.querySelector('article button');
+    h.w.BEATPORTDL_CONFIG.setLocalOnly(true);
+    assert.equal(icon.textContent,'◷');
+    delete h.data.issues;
+    h.data.jobs = rows;
+    h.data.active_overflow = [{media_key:active.media_key, mode:active.mode, state:active.state}];
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    assert.equal(icon.textContent,'◷');
+    assert.match(icon.title, /Venus: Failed/);
+    h.w.BEATPORTDL_CONFIG.setLocalOnly(false);
+    assert.match(icon.title, /^Retry transfer · Venus/);
+    h.w.confirm = () => true;
+    icon.click();
+    await h.settle();
+    assert.deepEqual(h.requests.filter(r => r.url.endsWith('/retry')).map(r => JSON.parse(r.data)), [{id:transfer.id}]);
+    delete h.data.active_overflow;
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    h.w.BEATPORTDL_CONFIG.setLocalOnly(true);
+    assert.match(icon.title, /^Retry transfer · Venus/);
+    assert.doesNotMatch(icon.title, /Local only: Queued/);
+});
+
 test('dual failures follow destination changes offline and fall back to the remaining failure', async t => {
     const local = {id:'local-job', media_key:'track:123', mode:'local', state:'failed', error:'Timed out'};
     const transfer = {...local, id:'transfer', mode:'library', state:'waiting_venus'};
