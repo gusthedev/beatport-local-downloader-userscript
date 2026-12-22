@@ -4,7 +4,7 @@ This repository contains the public browser side of a local Beatport download qu
 
 ## On-demand macOS activation
 
-Core **2.1.8** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
+Core **2.1.9** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
 
 Only explicit actions use the activation socket at `127.0.0.1:17855`. Page-load discovery, queue polling and confirmed-download synchronization always use `127.0.0.1:17854`, which is available only while the helper runs. Opening Beatport, opening the queue panel, returning to a tab, or background retries cannot start the helper. The helper still exits after three idle minutes; status reads never extend that deadline. No helper process runs at login or remains alive between uses.
 
@@ -12,7 +12,11 @@ Launchd wake failures are reported without falling back to Hazel. Pairing uses t
 
 ## Live queue panel
 
-Retry uses the original job and destination even after a lost connection. If both Local and Venus failed for the same item, the red icon retries the selected destination, regardless of failure order. If only one failed, it retries that job. The tooltip and confirmation identify the destination and whether the retry is a download or transfer. A late response cannot undo a newer submission’s click protection, replace a more recent pairing status, or pull you out of Settings after a transfer. Only a visible Issues view marks failures as reviewed. Local and Venus badges also follow destination changes in other tabs.
+Track icons follow the selected destination when both routes have jobs. Hover to see both statuses. If one is active and the other failed, select the failed route to retry it. With only one failure and no other active job, the icon still retries the original destination. On the same route active work takes priority, then the most recently updated failure (stable job ID breaks ties). Use **Issues** to choose any specific failure. Retry by ID preserves the original destination, including after a lost connection.
+
+Helper **3.1.6** adds compact status for active jobs beyond the first 60 without extra polling. Older helpers still work but cannot report active jobs outside their preview.
+
+A late response cannot undo a newer submission’s click protection, replace a more recent pairing status, or pull you out of Settings after a transfer. Only a visible Issues view marks failures as reviewed. Local and Venus badges also follow destination changes in other tabs.
 
 Private helper **3.1.5** preserves retries that arrive while a worker is finishing, honors Pause before starting the next job, and protects a new batch when a TXT filename is reused. These changes require no loader reinstall.
 
@@ -87,7 +91,7 @@ Current versions on `main`:
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
 | Loader (`beatport-local-loader.user.js`) | **1.6.7** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.1.8** | Downloaded, validated, and cached by the loader. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.1.9** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -108,7 +112,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.7** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.8**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.9**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 
