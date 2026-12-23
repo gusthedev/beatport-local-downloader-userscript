@@ -148,6 +148,90 @@ test('destination override queues only that track locally and does not switch th
     assert.equal(other.w.document.getElementById('tm-beatportdl-queue').style.left,'8px');
 });
 
+function onceMenu(h, mode) {
+    const icon = h.w.document.querySelector('article button');
+    icon.dispatchEvent(new h.w.MouseEvent('contextmenu', {bubbles:true,cancelable:true}));
+    assert.equal(h.q('[data-once]').hidden, false);
+    return h.q('[data-target=' + mode + ']');
+}
+
+test('one-time Venus retries a prepared transfer by ID before any repeat-download prompt', async t => {
+    const transfer = {...trackJob('library','waiting_venus','prepared'), error:'offline'};
+    const storage = sharedStorage({'beatport.downloaded.v1.track:123':Date.now(),'beatport.destinations.v1.track:123':2});
+    const h = enhanced(t, {jobs:[trackJob('local','downloading','active'),transfer],issues:[transfer]},()=>null,storage);
+    await h.settle();
+    h.w.BEATPORTDL_CONFIG.setLocalOnly(true);
+    const prompts = [];
+    h.w.confirm = message => { prompts.push(message); return prompts.length === 2; };
+    const button = onceMenu(h,'library');
+    button.click();
+    await h.settle();
+    assert.equal(actionPosts(h).length,0);
+    onceMenu(h,'library').click();
+    await h.settle();
+    assert.deepEqual(prompts, Array(2).fill('Retry transfer · Venus?'));
+    assert.equal(button.textContent,'Retry transfer · Venus');
+    assert.deepEqual(actionPosts(h).map(r=>[new URL(r.url).pathname,JSON.parse(r.data)]),[['/retry',{id:transfer.id}]]);
+    assert.equal(h.w.BEATPORTDL_CONFIG.localOnly,true);
+});
+
+test('one-time retries choose only the requested route, including a failed copy after disconnection', async t => {
+    const local = trackJob('local','failed','local');
+    const copy = trackJob('library','failed','copy',2);
+    const h = enhanced(t,{issues:[local,trackJob('library','failed','older'),copy]});
+    await h.settle();
+    const restore = failQueueRequests(h);
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    restore();
+    h.w.confirm = () => true;
+    for (const mode of ['local','library']) {
+        onceMenu(h,mode).click();
+        await h.settle();
+    }
+    assert.deepEqual(actionPosts(h).map(r=>[new URL(r.url).pathname,JSON.parse(r.data)]),
+        [['/retry',{id:local.id}],['/retry',{id:copy.id}]]);
+    assert.equal(h.w.BEATPORTDL_CONFIG.localOnly,false);
+});
+
+test('one-time active choices show status without submitting or retrying another route', async t => {
+    const h = enhanced(t,{active_overflow:[trackJob('local','queued','active')],issues:[trackJob('library','failed','other')]});
+    await h.settle();
+    h.w.confirm = () => assert.fail('unexpected confirmation');
+    const button = onceMenu(h,'local');
+    button.click();
+    await h.settle();
+    assert.equal(actionPosts(h).length,0);
+    assert.equal(button.textContent,'Queued · Local only');
+    assert.match(h.w.document.documentElement.textContent,/Queued · Local only/);
+});
+
+test('one-time new destination never inherits a failure from the other route', async t => {
+    const h = enhanced(t,{issues:[trackJob('library','failed','other')]});
+    await h.settle();
+    h.w.confirm = () => assert.fail('unexpected confirmation');
+    onceMenu(h,'local').click();
+    await h.settle();
+    assert.deepEqual(actionPosts(h).map(r=>[new URL(r.url).pathname,JSON.parse(r.data).mode]),[['/jobs','local']]);
+    assert.equal(h.w.BEATPORTDL_CONFIG.localOnly,false);
+});
+
+test('one-time stale menu cannot replace a retry with a new download or a different job', async t => {
+    const h = enhanced(t,{issues:[trackJob('library','failed','old')]});
+    await h.settle();
+    h.w.confirm = () => true;
+    for (const issues of [[trackJob('library','failed','new')],[]]) {
+        const button = onceMenu(h,'library');
+        h.data.issues = issues;
+        h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+        await h.settle();
+        button.click();
+        await h.settle();
+    }
+    assert.equal(actionPosts(h).length,0);
+    assert.equal(onceMenu(h,'library').textContent,'Download to Venus');
+});
+
 test('batch counts distinct media, saved items, duplicates and rejected lines',async t=>{
     const h=enhanced(t,{},(path,r)=>path==='/jobs'&&r.method==='POST'
         ? {added:1,outcomes:{'track:123':'queued','track:456':'saved'}}:null);
