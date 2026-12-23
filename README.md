@@ -4,7 +4,7 @@ This repository contains the public browser side of a local Beatport download qu
 
 ## On-demand macOS activation
 
-Core **2.1.9** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
+Core **2.1.10** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
 
 Only explicit actions use the activation socket at `127.0.0.1:17855`. Page-load discovery, queue polling and confirmed-download synchronization always use `127.0.0.1:17854`, which is available only while the helper runs. Opening Beatport, opening the queue panel, returning to a tab, or background retries cannot start the helper. The helper still exits after three idle minutes; status reads never extend that deadline. No helper process runs at login or remains alive between uses.
 
@@ -22,7 +22,7 @@ Private helper **3.1.5** preserves retries that arrive while a worker is finishi
 
 The panel starts collapsed near the top edge, away from the player. It can move to either side, collapses on outside clicks or Escape, and never places a full-page click-blocking backdrop over Beatport. It shows real queue stages, downloaded file/byte counts, per-job destination, failures and retries, and supports pasted batches and pausing after the current job. No fabricated percentage is shown. Delivered files are not described as already imported into a music app.
 
-The collapsed button always names the destination for **new** requests. The panel remembers its side; changing the destination does not redirect existing jobs. Right-click a media button (or press Shift+F10 while focused) for a one-time override. Shift-click still copies the link. An explicitly confirmed repeat can bypass recent-file suppression, never duplicate active work or overwrite a stored file.
+The collapsed button always names the destination for **new** requests. The panel remembers its side; changing the destination does not redirect existing jobs. Right-click a media button (or press Shift+F10 while focused) for a one-time choice without changing the default. Each destination shows its own action: retry the exact failed job after confirmation, show active status without submitting again, or start a new download. A failed transfer reuses the prepared file. If the job changes while the menu is open, reopen the menu to review it. Shift-click still copies the link. An explicitly confirmed repeat can bypass recent-file suppression, never duplicate active work or overwrite a stored file.
 
 - **Queue** shows the current phase, prepared file counts, grouped transfers and pending work. Move an item to the front, or cancel a job that has not started. Pause takes effect after the current job. **Transfer prepared files** stays available when idle and connected, even if the waiting jobs are on another page.
 - **Issues** includes all unresolved failures, even those hidden by clearing history. Retry one job, retry a prepared transfer without re-downloading it, or confirm Retry all. A red failure icon retries the original job after confirmation. Temporary network errors get at most two automatic retries; permission and credential failures do not enter that loop. Reviewing Issues acknowledges the full list, including more than 200 entries. A later failure of the same job alerts again.
@@ -91,7 +91,7 @@ Current versions on `main`:
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
 | Loader (`beatport-local-loader.user.js`) | **1.6.7** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.1.9** | Downloaded, validated, and cached by the loader. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.1.10** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -112,7 +112,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.7** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.9**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.10**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 

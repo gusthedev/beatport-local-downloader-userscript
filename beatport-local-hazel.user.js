@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.9
+// @version      2.1.10
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.9';
+    const CORE_VERSION = '2.1.10';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -502,14 +502,16 @@
         if (event.shiftKey) return copyMediaUrl(media, icon);
         const id = mediaKey(media);
         const mode = override || (loaderConfig.localOnly ? 'local' : 'library');
-        const entry = jobStates.get(id), issue = displayedJob(entry);
-        if (!override && issue?.status === 'failed') {
+        const entry = jobStates.get(id);
+        // Only the ordinary icon falls back to a job on the other route.
+        const issue = override ? entry?.[mode] : displayedJob(entry);
+        if (issue?.status === 'failed') {
             if (issue.id && (issue.state === 'failed' || issue.state === 'waiting_venus')) {
                 if (window.confirm(jobLabel(issue) + '?')) panelAction('/retry',{id:issue.id});
             } else showStatus('Open the queue to check this failed job before retrying.', false);
             return;
         }
-        if (!override && entry?.local && entry.library && queueLastSnapshot) {
+        if (issue && (override || (entry.local && entry.library && queueLastSnapshot))) {
             showStatus(jobLabel(issue));
             return;
         }
@@ -1275,6 +1277,7 @@
         if (field('panel').hidden === open) navigationEpoch++;
         if (!open) { clearAccountFields(); browseEpoch++; browseKey = ''; }
         field('once').hidden = true;
+        pendingIcon = null;
         field('toggle').hidden = open;
         field('panel').hidden = !open;
         field('toggle').setAttribute('aria-expanded', String(open));
@@ -1365,8 +1368,14 @@
     }
 
     function showDestinationMenu(icon) {
-        pendingIcon = {icon, key:mediaKey(icon._tmBeatportMedia)};
+        const key = mediaKey(icon._tmBeatportMedia);
+        const jobs = jobStates.get(key);
+        pendingIcon = {icon, key, jobs};
         const menu = field('once');
+        for (const button of menu.querySelectorAll('[data-target]')) {
+            const mode = button.dataset.target, job = jobs?.[mode];
+            button.textContent = job ? jobLabel(job) : mode === 'local' ? 'Download locally' : 'Download to Venus';
+        }
         menu.hidden = false;
         const rect = icon.getBoundingClientRect();
         menu.style.left = Math.max(4, Math.min(rect.left, innerWidth - menu.offsetWidth - 8)) + 'px';
@@ -1840,7 +1849,7 @@
             @media(pointer:coarse) { button,select { min-height:44px;min-width:44px; } }
           </style>
           <div data-once hidden role="group" aria-label="Download once"><small>This download only</small>
-            <button data-target="library">Download to Venus</button><button data-target="local">Download locally</button>
+            <button data-target="library"></button><button data-target="local"></button>
           </div>
           <button type="button" data-toggle aria-expanded="false">Downloads</button>
           <section data-panel hidden aria-label="Beatport download queue">
@@ -1958,7 +1967,11 @@
                 const selection = pendingIcon;
                 pendingIcon = null;
                 if (!selection || !selection.icon.isConnected || selection.key !== mediaKey(selection.icon._tmBeatportMedia)) return;
-                handleMediaAction(event, selection.icon, button.dataset.target);
+                const mode = button.dataset.target;
+                const shown = selection.jobs?.[mode], current = jobStates.get(selection.key)?.[mode];
+                if (shown?.id !== current?.id || shown?.status !== current?.status || shown?.state !== current?.state) {
+                    showStatus('Job changed. Reopen the destination menu.', false);
+                } else handleMediaAction(event, selection.icon, mode);
                 selection.icon.focus({preventScroll:true});
             });
         }
