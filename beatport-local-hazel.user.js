@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.10
+// @version      2.1.11
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.10';
+    const CORE_VERSION = '2.1.11';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -160,8 +160,12 @@
         return mode === 'local' ? 'Local only' : 'Venus';
     }
 
+    function observedStatus(job) {
+        return (!queueLastSnapshot && job.status !== 'failed' ? 'Last known: ' : '') + jobLabels[job.status];
+    }
+
     function jobLabel(job) {
-        const action = job.status !== 'failed' ? jobLabels[job.status]
+        const action = job.status !== 'failed' ? observedStatus(job)
             : job.state === 'waiting_venus' ? 'Retry transfer' : 'Retry download';
         return action + ' · ' + routeName(job.mode);
     }
@@ -188,6 +192,7 @@
         }
         const previous = jobStates;
         jobStates = next;
+        if (pendingIcon) renderDestinationChoices();
         for (const key of new Set([...previous.keys(), ...next.keys()])) {
             const before = previous.get(key), after = next.get(key);
             if (['local','library'].some(mode => before?.[mode]?.status !== after?.[mode]?.status ||
@@ -371,7 +376,7 @@
             : `Queue ${download}`;
         const status = job && jobLabel(job) + (state === 'failed' ? ' · see Issues for details' : '');
         const other = entry?.local && entry.library && (job === entry.local ? entry.library : entry.local);
-        const alternate = other && routeName(other.mode) + ': ' + jobLabels[other.status];
+        const alternate = other && routeName(other.mode) + ': ' + observedStatus(other);
         const context = state === 'failed' || other ? description + ' ' + name : action;
         icon.title = [status, alternate, icon.dataset.saved, context, 'Right-click for destination · Shift-click copies the URL'].filter(Boolean).join(' · ');
         icon.setAttribute('aria-label', icon.title);
@@ -507,12 +512,12 @@
         const issue = override ? entry?.[mode] : displayedJob(entry);
         if (issue?.status === 'failed') {
             if (issue.id && (issue.state === 'failed' || issue.state === 'waiting_venus')) {
-                if (window.confirm(jobLabel(issue) + '?')) panelAction('/retry',{id:issue.id});
+                if (!retryPending(issue.id) && window.confirm(jobLabel(issue) + '?')) panelAction('/retry',{id:issue.id});
             } else showStatus('Open the queue to check this failed job before retrying.', false);
             return;
         }
-        if (issue && (override || (entry.local && entry.library && queueLastSnapshot))) {
-            showStatus(jobLabel(issue));
+        if (issue?.mode === mode) {
+            showStatus(jobLabel(issue) + (queueLastSnapshot ? '' : ' · Use Start / reconnect to refresh.'));
             return;
         }
         const downloaded = downloadTime(media);
@@ -1367,15 +1372,26 @@
         window.addEventListener('pageshow', render);
     }
 
+    function destinationChanged(selection, mode) {
+        const shown = selection.jobs?.[mode], current = jobStates.get(selection.key)?.[mode];
+        return shown?.id !== current?.id || shown?.status !== current?.status || shown?.state !== current?.state;
+    }
+
+    function renderDestinationChoices() {
+        for (const button of field('once').querySelectorAll('[data-target]')) {
+            const mode = button.dataset.target, job = pendingIcon.jobs?.[mode];
+            const label = destinationChanged(pendingIcon, mode) ? 'Job changed · reopen menu'
+                : job ? jobLabel(job) : mode === 'local' ? 'Download locally' : 'Download to Venus';
+            if (button.textContent !== label) button.textContent = label;
+        }
+    }
+
     function showDestinationMenu(icon) {
         const key = mediaKey(icon._tmBeatportMedia);
         const jobs = jobStates.get(key);
         pendingIcon = {icon, key, jobs};
         const menu = field('once');
-        for (const button of menu.querySelectorAll('[data-target]')) {
-            const mode = button.dataset.target, job = jobs?.[mode];
-            button.textContent = job ? jobLabel(job) : mode === 'local' ? 'Download locally' : 'Download to Venus';
-        }
+        renderDestinationChoices();
         menu.hidden = false;
         const rect = icon.getBoundingClientRect();
         menu.style.left = Math.max(4, Math.min(rect.left, innerWidth - menu.offsetWidth - 8)) + 'px';
@@ -1561,6 +1577,15 @@
         field('waiting-note').textContent = snapshot.venus ? '' : (snapshot.note || '').replace(/^\d+ prepared job\(s\) saved locally\.\s*/,'');
     }
 
+    function setQueueSnapshot(snapshot) {
+        const changed = !!snapshot !== !!queueLastSnapshot;
+        queueLastSnapshot = snapshot;
+        if (!changed) return;
+        // Keep the original menu targets: only the freshness of their labels changed.
+        if (pendingIcon && !snapshot) renderDestinationChoices();
+        for (const key of jobStates.keys()) refreshKey(key);
+    }
+
     function renderQueue(snapshot) {
         // Reuse this partition on view changes, toggles and cross-tab updates.
         const current = [], history = [];
@@ -1568,7 +1593,7 @@
             if (['queued','downloading','processing','waiting_venus'].includes(job.state)) current.push(job);
             else if (['completed','failed','cancelled'].includes(job.state)) history.push(job);
         }
-        queueLastSnapshot = { ...snapshot, current, history };
+        setQueueSnapshot({ ...snapshot, current, history });
         syncDownloadedRecords(snapshot.download_revision);
         updateJobIcons(snapshot);
         field('account-save').disabled = !!(accountSaving || snapshot.active);
@@ -1645,7 +1670,7 @@
             // A later request already observed the helper. Retry current work as
             // needed, but do not paint the earlier outage over its connection state.
             if (order < lastPairingOrder) return;
-            queueLastSnapshot = null;
+            setQueueSnapshot(null);
             field('loader-settings').hidden = false; // Release checks also work while the helper sleeps.
             browseEpoch++; browseKey = '';
             field('online').textContent = '';
@@ -1678,10 +1703,24 @@
         return pollQueue();
     }
 
+    const pendingRetries = new Set();
+    function retryPending(id) {
+        const busy = id === '*' ? pendingRetries.size : pendingRetries.has(id) || pendingRetries.has('*');
+        if (!busy) return false;
+        showStatus('Retry already in progress.');
+        return true;
+    }
+
     async function panelAction(path, data = {}) {
+        const retry = path === '/retry' ? data.id : path === '/retry-failed' ? '*' : null;
+        if (retry && retryPending(retry)) return;
+        if (retry) pendingRetries.add(retry);
         const navigation = navigationEpoch;
         try {
-            await queueAPI(path, data);
+            const result = await queueAPI(path, data);
+            if (retry && result?.accepted === false) {
+                showStatus(retry === '*' ? 'No failed jobs left to retry.' : 'This job no longer needs retrying.');
+            }
             browseKey = ''; browseEpoch++;
             if (path === '/send-to-venus') {
                 if (navigation === navigationEpoch && !document.hidden && !queuePageHidden) setView('queue');
@@ -1690,6 +1729,7 @@
             await refreshQueueAfterAction();
         }
         catch (error) { queueMessage(error.message, true); }
+        finally { if (retry) pendingRetries.delete(retry); }
     }
 
     function clearAccountFields() {
@@ -1929,6 +1969,7 @@
             }
         } catch {}
         field('retry-failed').addEventListener('click', () => {
+            if (retryPending('*')) return;
             const count = queueLastSnapshot?.retryable_count || 0;
             if (count && window.confirm(`Retry ${count} failed job(s), including older failures in saved history? Each keeps its original destination and resumes from its saved stage. Finished files will not be downloaded again.`)) panelAction('/retry-failed');
         });
@@ -1968,8 +2009,7 @@
                 pendingIcon = null;
                 if (!selection || !selection.icon.isConnected || selection.key !== mediaKey(selection.icon._tmBeatportMedia)) return;
                 const mode = button.dataset.target;
-                const shown = selection.jobs?.[mode], current = jobStates.get(selection.key)?.[mode];
-                if (shown?.id !== current?.id || shown?.status !== current?.status || shown?.state !== current?.state) {
+                if (destinationChanged(selection,mode)) {
                     showStatus('Job changed. Reopen the destination menu.', false);
                 } else handleMediaAction(event, selection.icon, mode);
                 selection.icon.focus({preventScroll:true});
