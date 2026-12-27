@@ -206,6 +206,110 @@ test('one-time active choices show status without submitting or retrying another
     assert.match(h.w.document.documentElement.textContent,/Queued · Local only/);
 });
 
+test('a disconnected active route is last-known, not a live status or a new submission', async t => {
+    const h = enhanced(t,{jobs:[trackJob('library','downloading','live')],issues:[trackJob('local','failed','other')]});
+    await h.settle();
+    const icon = h.w.document.querySelector('article button');
+    const button = onceMenu(h,'library');
+    const restore = failQueueRequests(h);
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    restore();
+    h.w.confirm = () => assert.fail('a stale active status should not prompt for another job');
+    assert.match(icon.title,/Last known: Downloading · Venus/);
+    assert.equal(button.textContent,'Last known: Downloading · Venus');
+    button.click();
+    assert.match(h.w.document.getElementById('tm-beatportdl-status').textContent,/Last known: Downloading · Venus.*reconnect/);
+    icon.click();
+    await h.settle();
+    assert.equal(actionPosts(h).length,0);
+    assert.equal(h.downloads.length,0);
+    assert.equal(onceMenu(h,'local').textContent,'Retry download · Local only');
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    assert.match(icon.title,/^Downloading · Venus/);
+    assert.equal(button.textContent,'Downloading · Venus');
+});
+
+test('stale retry feedback refreshes the original route without resubmitting', async t => {
+    const h = enhanced(t,{issues:[trackJob('library','failed','mine')]}, path => {
+        if (path !== '/retry') return;
+        h.data.issues = [];
+        h.data.jobs = [trackJob('library','queued','mine')];
+        return {accepted:false};
+    });
+    await h.settle();
+    h.w.confirm = () => true;
+    onceMenu(h,'library').click();
+    await h.settle();
+    assert.equal(actionPosts(h).length,1);
+    assert.equal(onceMenu(h,'library').textContent,'Queued · Venus');
+    assert.match(h.w.document.getElementById('tm-beatportdl-status')?.textContent || '',/no longer needs retry/i);
+});
+
+test('retry clicks share a pending job guard across controls but not destinations', async t => {
+    const h = setup(t,sharedStorage(),{deferActions:true});
+    h.setSnapshot({jobs:[trackJob('library','failed','a'),trackJob('local','failed','b')]});
+    h.open(); await h.settle();
+    let prompts = 0;
+    h.w.confirm = () => { prompts++; return true; };
+    const icon = h.w.document.querySelector('article button');
+    icon.click();
+    onceMenu(h,'library').click();
+    onceMenu(h,'local').click();
+    await h.settle();
+    const ids = () => actionPosts(h).map(request => JSON.parse(request.data).id);
+    assert.deepEqual(ids(),['a','b']);
+    assert.equal(prompts,2);
+    await respondAction(h,0,503);
+    icon.click();
+    await h.settle();
+    assert.deepEqual(ids(),['a','b','a']);
+    await respondAction(h,1);
+    await respondAction(h,2);
+});
+
+test('retry-all and targeted retries never prompt over each other', async t => {
+    const h = setup(t,sharedStorage(),{deferActions:true});
+    h.setSnapshot({retryable_count:1,jobs:[trackJob('local','failed','one')]});
+    h.open(); await h.settle();
+    let prompts = 0;
+    h.w.confirm = () => { prompts++; return true; };
+    const all = h.q('[data-retry-failed]');
+    onceMenu(h,'local').click();
+    all.click();
+    await h.settle();
+    assert.equal(prompts,1);
+    await respondAction(h,0);
+    all.click();
+    onceMenu(h,'local').click();
+    all.click();
+    await h.settle();
+    assert.equal(prompts,2);
+    assert.deepEqual(actionPosts(h).map(r=>new URL(r.url).pathname),['/retry','/retry-failed']);
+    actionPosts(h)[1].onload({status:200,responseText:'{"accepted":false}'});
+    await h.settle();
+    assert.match(h.w.document.getElementById('tm-beatportdl-status').textContent,/No failed jobs left/);
+});
+
+test('an open menu never revives outdated status after reconnect', async t => {
+    const h = enhanced(t,{jobs:[trackJob('local','queued','old')]});
+    await h.settle();
+    const button = onceMenu(h,'local');
+    const restore = failQueueRequests(h);
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    restore();
+    h.data.jobs = [];
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));
+    await h.settle();
+    assert.match(button.textContent,/Job changed/);
+    button.click();
+    await h.settle();
+    assert.equal(actionPosts(h).length,0);
+    assert.equal(onceMenu(h,'local').textContent,'Download locally');
+});
+
 test('one-time new destination never inherits a failure from the other route', async t => {
     const h = enhanced(t,{issues:[trackJob('library','failed','other')]});
     await h.settle();
