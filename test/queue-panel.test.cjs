@@ -1939,6 +1939,57 @@ for (const endpoint of ['/jobs','/summary']) {
     }
 }
 
+test('retry guard: a second destination supersedes the first refresh without unlocking either job', async t => {
+    const h = setup(t,sharedStorage(),{deferJobs:true,deferActions:true});
+    const local = trackJob('local','failed','download');
+    const venus = {...trackJob('library','waiting_venus','transfer'),error:'offline'};
+    const failed = {jobs:[local,venus],retryable_count:2};
+    await respondQueueRead(h,0,failed);
+    h.w.confirm = () => true;
+    const retry = async mode => { onceMenu(h,mode).click(); await h.settle(); };
+    const ids = () => actionPosts(h).map(r => JSON.parse(r.data).id);
+    await retry('local');
+    await respondAction(h,0); // First post-action read starts.
+    await retry('library');
+    assert.deepEqual(ids(),['download','transfer']);
+    await respondAction(h,1);
+    assert.equal(queueReads(h).length,2,'the second action must not start a parallel read');
+    await respondQueueRead(h,1,failed);
+    assert.equal(queueReads(h).length,3);
+    await retry('local');
+    await retry('library');
+    assert.deepEqual(ids(),['download','transfer'],'both guards last through the replacement read');
+    await respondQueueRead(h,2,{jobs:[{...local,state:'queued'},{...venus,updated:2}]});
+    await retry('local');
+    await retry('library');
+    assert.deepEqual(ids(),['download','transfer','transfer'],'only the newly failed transfer can retry');
+});
+
+test('retry guard: a suspended bulk retry survives a stale timeout and recovers passively after disconnection', async t => {
+    const h = setup(t,sharedStorage(),{deferJobs:true,deferActions:true}), clock = queueClock(h);
+    await respondQueueRead(h,0,{jobs:[trackJob('local','failed','work')],retryable_count:1});
+    h.open(); // Hold the older status read.
+    h.w.confirm = () => true;
+    const all = h.q('[data-retry-failed]');
+    all.click(); await h.settle();
+    h.w.dispatchEvent(new h.w.PageTransitionEvent('pagehide',{persisted:true}));
+    await respondAction(h,0);
+    queueReads(h)[1].ontimeout(); await h.settle();
+    assert.equal(queueReads(h).length,2,'no reads while suspended');
+    h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow',{persisted:true}));
+    assert.equal(queueReads(h).length,3);
+    onceMenu(h,'local').click();
+    all.click(); await h.settle();
+    assert.equal(actionPosts(h).length,1,'neither retry control can resubmit before the refresh');
+    queueReads(h)[2].onerror(); await h.settle();
+    await clock.tick(1500);
+    await respondQueueRead(h,3,{jobs:[],retryable_count:0});
+    assert.equal(all.hidden,true);
+    assert.deepEqual(actionPosts(h).map(r=>new URL(r.url).pathname),['/retry-failed']);
+    assert(!h.requests.some(isActivation));
+    assert.equal(h.downloads.length,0);
+});
+
 test('retry guard: a failed refresh releases only retries whose POST already finished', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true, deferActions:true});
     const failed = mode => trackJob(mode,'failed',mode);
