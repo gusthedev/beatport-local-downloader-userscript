@@ -4,7 +4,7 @@ This repository contains the public browser side of a local Beatport download qu
 
 ## On-demand macOS activation
 
-Core **2.1.12** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
+Core **2.1.13** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
 
 Only explicit actions use the activation socket at `127.0.0.1:17855`. Page-load discovery, queue polling and confirmed-download synchronization always use `127.0.0.1:17854`, which is available only while the helper runs. Opening Beatport, opening the queue panel, returning to a tab, or background retries cannot start the helper. The helper still exits after three idle minutes; status reads never extend that deadline. No helper process runs at login or remains alive between uses.
 
@@ -43,7 +43,7 @@ Queue status reads coalesce overlapping download updates. Helper 3.1.3 also adve
 
 The core retains a status refresh after successful queue actions, including Retry, Pause/Resume, and Clear History, even if a status request is already running. Overlapping actions share a fresh read after the outstanding request finishes; superseded responses cannot replace queue status. Hidden or suspended pages retain the refresh until restored. Failed actions are not retried automatically.
 
-Track, artist, and label actions stay beside metadata, outside artwork, waveform, and playback controls. Saved checkmarks apply to both rows and the player. Partial row updates and nested marquee text are reconciled without duplicate controls; recycled now-playing links cannot inherit another track's temporary feedback. Download-button pointer events and Enter/Space activation do not also trigger row or player shortcuts; normal player controls and the Safari 27 buffering fix are unchanged.
+Track buttons stay beside titles, outside artwork, waveform, and playback controls. Saved checkmarks apply to both rows and the player. Partial row updates and nested marquee text are reconciled without duplicate controls; recycled now-playing links cannot inherit another track's temporary feedback. Download-button pointer events and Enter/Space activation do not also trigger row or player shortcuts; normal player controls and the Safari 27 buffering fix are unchanged.
 
 The core excludes decorative scrolling-text copies from download actions and accessible names. Where download buttons sit inside a marquee, names truncate to fit while buttons stay stationary and visible; full names remain in the download-button tooltips. Artwork, waveform, player controls, and marquees without download actions are unchanged.
 
@@ -73,14 +73,14 @@ For manual retries with helper 3.1.3, change only the `.log` extension to `.txt`
 
 ## Features
 
-- Adds local-download actions beside eligible track, release, playlist, chart, label, and artist links.
+- Adds download buttons only for tracks, releases, playlists, and charts. On a multi-track release, use the button beside the album title for the whole release or the buttons in the track list for individual tracks. Artist and label names remain navigation links, including in the player.
 - Adds one page-title action for each supported Beatport media page, including library playlists.
 - Describes each download action in its tooltip and accessible name, including the link or page title, media scope, local FLAC download, and Shift-click copy shortcut.
 - Reconciles controls during Beatport single-page navigation without repeatedly rescanning the entire document.
 - Blocks duplicate submissions for 1.5 seconds per item and destination across controls in the same tab. A failed request releases only its own protection, so you can retry immediately without a late failure clearing a newer request’s protection.
 - Cleans temporary browser object URLs on a timer or when the page closes.
 - Deduplicates repeated links within the same list row and supports Shift-click to copy a canonical Beatport URL.
-- Shows queue-accepted/copied feedback and confirms potentially large artist or label catalog jobs by default.
+- Whole artist and label catalogs can still be pasted into **Add a list of links**. This always requires confirmation, regardless of the legacy loader’s artist/label preference.
 - Confirmed downloads show **✓** permanently and ask before downloading again. Recently submitted but unconfirmed items show **↻**, not a completed checkmark; that separate resubmission reminder lasts 90 days. Submission cleanup never deletes confirmed-download marks. Previously expired submission markers are not recreated, but saved completed jobs rebuild confirmed marks regardless of age or History visibility.
 - Processes repeated row links once per batch and limits title-control work to relevant changes.
 - Provides a destination selector in the queue panel synchronized with the loader menu. Each job retains the destination selected when it was submitted.
@@ -93,7 +93,7 @@ Current versions on `main`:
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
 | Loader (`beatport-local-loader.user.js`) | **1.6.7** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.1.12** | Downloaded, validated, and cached by the loader. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.1.13** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -114,7 +114,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.7** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.12**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.13**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 

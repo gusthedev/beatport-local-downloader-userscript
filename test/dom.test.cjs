@@ -34,8 +34,6 @@ for (const [type, pathname, description] of [
  ['release', '/release/test/123', 'full release'],
  ['playlist', '/playlist/test/123', 'playlist'],
  ['chart', '/chart/test/123', 'chart'],
- ['artist', '/artist/test/123', 'artist catalog'],
- ['label', '/label/test/123', 'label catalog'],
  ['playlist', '/library/playlists/123', 'playlist'],
 ]) {
  test(`download labels describe link and page context for ${pathname}`, async t => {
@@ -71,6 +69,31 @@ for (const [type, pathname, description] of [
    assertDownloadLabels(button, description, name);
    for (const attribute of ['title', 'aria-label']) assert.doesNotMatch(button.getAttribute(attribute), /Submitted/);
   }
+ });
+}
+
+for (const kind of ['artist', 'label']) {
+ test(`${kind} names and profile headings stay navigation-only when Beatport reuses a release page`, async t => {
+  const h = setup(t, new Map(), {
+   url: 'https://www.beatport.com/release/test/1',
+   html: '<main><h1>Title</h1><a href="/release/test/1">Name</a><article><a href="/track/test/2">Track</a></article></main>',
+  });
+  await h.settle();
+  const { document, history } = h.w;
+  const name = document.querySelector('main > a');
+  assert.equal(document.querySelectorAll('main button').length, 3);
+  const path = '/' + kind + '/test/3';
+  name.href = path;
+  history.pushState({}, '', path);
+  await h.settle();
+  assert.equal(name.getAttribute('href'), path);
+  assert.equal(document.querySelectorAll('main button').length, 1);
+  assert.equal(document.querySelector('article button').dataset.tmBeatportMediaKey, 'track:2');
+  assert.equal(document.querySelector('main').classList.contains('tm-beatportdl-page-title-wrap'), false);
+  history.replaceState({}, '', '/release/second/4');
+  await h.settle();
+  assert.equal(document.querySelector('h1 + button').dataset.tmBeatportMediaKey, 'release:4');
+  assert.equal(document.querySelectorAll('main button').length, 2);
  });
 }
 
@@ -213,16 +236,17 @@ for (const [layout, rowClass, playerAttributes, titleMarkup] of [
   await h.settle();
   const player = h.w.document.querySelector('main + div');
   const buttons = [...h.w.document.querySelectorAll('.tm-beatportdl-local-icon')];
-  assert.equal(buttons.length, 4, 'one row control plus track, artist and label in player');
+  assert.equal(buttons.length, 2, 'one track control each in row and player');
   assert.equal(h.w.document.querySelectorAll('main button').length, 1);
-  assert.equal(player.querySelectorAll('.tm-beatportdl-local-icon').length, 3);
+  assert.equal(player.querySelectorAll('.tm-beatportdl-local-icon').length, 1);
   assert.equal(player.querySelector('canvas').childNodes.length, 0);
   assert.equal(h.w.document.querySelector('nav button'), null);
-  for (const button of buttons.filter(b=>b.dataset.tmBeatportMediaKey==='track:123')) {
+  for (const button of buttons) {
+   assert.equal(button.dataset.tmBeatportMediaKey, 'track:123');
    assert.equal(button.textContent, '✓'); assert.match(button.title, /Downloaded/);
   }
   h.w.GM_setValue('beatport.downloaded.v1.artist:456', Date.now());
-  assert.equal(player.querySelector('[data-tm-beatport-media-key="artist:456"]').textContent, '✓');
+  assert.equal(player.querySelector('[data-tm-beatport-media-key="artist:456"]'), null);
 
   // React keeps the link but changes the now-playing ID and nested marquee text.
   const track = player.querySelector('a[href^="/track/"]'), icon = track.nextElementSibling;
@@ -276,13 +300,13 @@ test('nested headings still reconcile after row-scoped mutation batching', async
  await h.settle(); assert.match(h.w.document.querySelector('h1 + button').title,/renamed/);
 });
 
-test('scrolling metadata never duplicates actions or names and keeps buttons outside ellipsized text', async t => {
+test('scrolling metadata keeps track actions outside ellipsized text and restores native artist scrolling', async t => {
  const h=setup(t,new Map([['beatport.downloaded.v1.artist:456',Date.now()]]),{
   html:`<main></main><div data-testid="bp-player">
    <div class="Player_titleRow__fixture"><a href="/track/test/123"><div data-testid="marquee-parent">
     <div>Track Original Mix</div><div data-testid="marquee-pseudo">Track Original Mix</div></div></a></div>
    <div data-testid="marquee-parent" id="artists"><div class="Marquee-style__MarqueeElement-fixture"><div class="Player_artists__fixture">
-    <a href="/artist/first/456">First artist with a long name</a>, <a href="/artist/second/789">Second artist with a long name</a>
+    <a href="/release/long/456">Release with a long name</a>
    </div></div></div><canvas></canvas><button aria-label="Play">Play</button></div>`,
   url:'https://www.beatport.com/genre/house/5'
  });
@@ -293,8 +317,7 @@ test('scrolling metadata never duplicates actions or names and keeps buttons out
  const copy=original.cloneNode(true);copy.dataset.testid='marquee-pseudo';artists.appendChild(copy);
  await h.settle();
  assert.equal(copy.querySelectorAll('button').length,0);
- assert.equal(artists.querySelectorAll('button').length,2);
- assert.equal(original.querySelector('button').textContent,'✓');
+ assert.equal(artists.querySelectorAll('button').length,1);
  assert(artists.classList.contains('tm-beatportdl-action-marquee'));
  assert.equal(h.w.getComputedStyle(copy).display,'none');
  assert.equal(h.w.getComputedStyle(original).animation,'none');
@@ -305,10 +328,11 @@ test('scrolling metadata never duplicates actions or names and keeps buttons out
  const title=h.w.document.querySelector('[data-tm-beatport-media-key="track:123"]');
  assert.equal(title.title.match(/Track Original Mix/g).length,1);
  assert.equal(h.w.getComputedStyle(h.w.document.querySelector('canvas')).display,'inline');
- original.querySelectorAll('a').forEach(a=>a.href='/genre/house/5');
+ original.querySelector('a').href='/artist/first/456';
  await h.settle();
  assert.equal(artists.querySelectorAll('button').length,0);
  assert.equal(artists.classList.contains('tm-beatportdl-action-marquee'),false,'styles released with actions');
+ assert.notEqual(h.w.getComputedStyle(copy).display,'none');
 });
 test('recent submissions require confirmation while Shift-click still copies without a job',async t=>{
  const h=setup(t);await h.settle();let confirms=0,clickedDownloads=0,copied='';
@@ -338,8 +362,9 @@ for(const pathname of ['/track/test/123','/release/test/123','/artist/test/123',
   });
   await h.settle();
   const buttons=[...h.w.document.querySelectorAll('main button')];
-  assert.equal(buttons.length,2);
-  assert.equal(buttons.find(b=>b.dataset.tmBeatportMediaKey==='track:456').textContent,'✓');
+  assert.equal(buttons.length,1);
+  assert.equal(buttons[0].dataset.tmBeatportMediaKey,'track:456');
+  assert.equal(buttons[0].textContent,'✓');
   assert.equal(h.w.document.querySelector('[data-testid="marquee-pseudo"] button'),null);
  });
 }

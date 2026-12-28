@@ -106,8 +106,6 @@ test('Shift-click copies canonical URLs for every supported Beatport route', t =
         ['https://beatport.com/release/title/456/', 'release', '456', 'https://www.beatport.com/release/title/456/'],
         ['/playlist/my-list/789', 'playlist', '789', 'https://www.beatport.com/playlist/my-list/789'],
         ['/chart/my-chart/10', 'chart', '10', 'https://www.beatport.com/chart/my-chart/10'],
-        ['/label/my-label/11', 'label', '11', 'https://www.beatport.com/label/my-label/11'],
-        ['/artist/my-artist/12', 'artist', '12', 'https://www.beatport.com/artist/my-artist/12'],
         ['/library/playlists/13?x=1', 'playlist', '13', 'https://www.beatport.com/library/playlists/13'],
         ['http://user:secret@beatport.com:8080/track/title/14', 'track', '14', 'https://www.beatport.com/track/title/14'],
     ];
@@ -264,19 +262,32 @@ test('recognizes anchors from a different window', t => {
     assert.equal(anchor.nextElementSibling.dataset.tmBeatportMediaKey, 'track:42');
 });
 
-for (const [kind, accept] of [['artist', true], ['label', false]]) {
-    test('large catalog confirmation: ' + kind, t => {
-        const w = linksPage(t, ['/' + kind + '/example/42']);
-        w.BEATPORTDL_CONFIG.getHelperToken = () => 'a'.repeat(64);
-        const prompts = [], requests = [];
-        w.confirm = message => { prompts.push(message); return accept; };
-        w.GM_xmlhttpRequest = request => requests.push(request);
-        w.document.querySelector('button').click();
-        assert.equal(prompts.length, 1);
-        assert.ok(prompts[0].includes(kind));
-        assert.equal(requests.length, Number(accept));
-    });
-}
+test('a multi-track release queues the whole album once or an individual track from its row', async t => {
+    const album = 'https://www.beatport.com/release/example/42';
+    const w = page(t, `<main>
+        <h1 class="ReleaseDetailCard-style__Name-fixture">Example album</h1>
+        <a href="/artist/example/9">Artist</a><a href="/label/example/10">Label</a>
+        <article><a href="/track/first/1">First</a></article>
+        <article><a href="/track/second/2">Second</a></article>
+    </main>`, album + '?ref=list');
+    w.eval(source);
+    const requests = [];
+    w.BEATPORTDL_CONFIG.getHelperToken = () => 'a'.repeat(64);
+    w.GM_xmlhttpRequest = request => {
+        if (request.url.endsWith('/health')) request.onload({status:200, responseText:'{}'});
+        else if (request.method === 'POST' && request.url.endsWith('/jobs')) requests.push(JSON.parse(request.data).urls);
+        else assert.fail('Unexpected request');
+    };
+    const buttons = [...w.document.querySelectorAll('main button')];
+    assert.deepEqual(buttons.map(b => b.dataset.tmBeatportMediaKey), ['release:42', 'track:1', 'track:2']);
+    assert.match(buttons[0].title, /full release Example album/);
+    buttons[0].click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [[album]]);
+    buttons[2].click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [[album], ['https://www.beatport.com/track/second/2']]);
+});
 
 test('repeated links get one button on the best text within each row', t => {
     const row = '<article><a href="/track/test/1">Short</a><a href="/track/test/1">Track Name (Extended Mix)</a></article>';
