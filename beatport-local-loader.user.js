@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local Download Loader
 // @namespace    local.beatportdl.hazel.loader
-// @version      1.6.7
+// @version      1.6.8
 // @description  Loads the shared Beatport userscript maintained on GitHub.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -27,7 +27,6 @@
 (function () {
     'use strict';
 
-    const CONFIRM_LARGE_JOBS_KEY = 'beatportLoader.confirmLargeJobs.v1';
     const LOCAL_ONLY_KEY = 'beatportLoader.localOnly.v1';
     const HELPER_TOKEN_KEY = 'beatportLoader.helperToken.v1';
     const PAIRING_BUILD_KEY = 'beatportLoader.pairingBuild.v1';
@@ -64,9 +63,7 @@
         helperEnabled: true,
         getHelperToken() { return GM_getValue(HELPER_TOKEN_KEY, ''); },
         setHelperToken(value) { GM_setValue(HELPER_TOKEN_KEY, value); },
-        get confirmLargeJobs() {
-            return GM_getValue(CONFIRM_LARGE_JOBS_KEY, true) !== false;
-        },
+        checkSharedCore(report) { checkForSharedCoreUpdate({manual:true, report}); },
         setLocalOnly(value) {
             GM_setValue(LOCAL_ONLY_KEY, value === true);
             announceMode();
@@ -187,10 +184,10 @@
         window.alert(`[Beatport loader] ${message}`);
     }
 
-    function reportCurrent(source) {
+    function reportCurrent(source, report) {
         const version = sharedCoreVersion(source);
-        if (activeSource === source) notify(`The shared core is current (${version}).`);
-        else notify(`Cached: ${version}. Active: ${activeSource ? sharedCoreVersion(activeSource) : 'none'}. Reload this tab to use the cached core.`);
+        if (activeSource === source) report(`The shared core is current (${version}).`);
+        else report(`Cached: ${version}. Active: ${activeSource ? sharedCoreVersion(activeSource) : 'none'}. Reload this tab to use the cached core.`);
     }
 
     function cacheSharedCore(nextSource, response) {
@@ -201,9 +198,9 @@
         else GM_deleteValue(STORAGE.etag);
     }
 
-    function checkForSharedCoreUpdate({ manual = false } = {}) {
+    function checkForSharedCoreUpdate({ manual = false, report = notify } = {}) {
         if (updateInFlight) {
-            if (manual) notify('An update check is already running.');
+            if (manual) report('An update check is already running.');
             return;
         }
 
@@ -230,10 +227,10 @@
             updateInFlight = false;
             const suffix = activeSource ? ' The cached core remains active.' : '';
             console.warn(`[Beatport loader] ${message}${suffix}`, error || '');
-            if (manual) notify(`${message}${suffix}`);
+            if (manual) report(`${message}${suffix}`);
         }
 
-        GM_xmlhttpRequest({
+        const request = {
             method: 'GET',
             url: manual ? `${SHARED_SCRIPT_URL}&tm_refresh=${Date.now()}` : SHARED_SCRIPT_URL,
             headers,
@@ -245,12 +242,12 @@
                 if ((previousSource && GM_getValue(STORAGE.lastAttempt, 0) !== attempt) ||
                     GM_getValue(STORAGE.source, '') !== previousSource) {
                     if (!activeSource) startCachedCore();
-                    if (manual) notify('Another tab updated the cache or started a newer check. Check shared-core status.');
+                    if (manual) report('Another tab updated the cache or started a newer check. Check shared-core status.');
                     return;
                 }
 
                 if (response.status === 304 && previousSource) {
-                    if (manual) reportCurrent(previousSource);
+                    if (manual) reportCurrent(previousSource, report);
                     return;
                 }
                 if (response.status !== 200) {
@@ -280,9 +277,9 @@
                 cacheSharedCore(nextSource, response);
 
                 if (manual) {
-                    if (startNow) notify(`Shared core ${version} was saved and started.`);
-                    else if (changed) notify(`Shared core ${version} was saved. Reload the page to use it.`);
-                    else reportCurrent(nextSource);
+                    if (startNow) report(`Shared core ${version} was saved and started.`);
+                    else if (changed) report(`Shared core ${version} was saved. Reload the page to use it.`);
+                    else reportCurrent(nextSource, report);
                 } else if (changed && previousSource) {
                     console.info(`[Beatport loader] Shared core ${version} cached for the next page load.`);
                 }
@@ -293,7 +290,10 @@
             ontimeout() {
                 fail('The shared core update check timed out.');
             },
-        });
+            onabort() { fail('The shared core update check was cancelled.'); },
+        };
+        try { GM_xmlhttpRequest(request); }
+        catch (error) { fail('The shared core update check failed.', error); }
     }
 
     GM_registerMenuCommand('Check for shared-core updates now', () => {
@@ -306,17 +306,10 @@
         const details = [
             `Active: ${activeSource ? sharedCoreVersion(activeSource) : 'none'}`,
             `Cached: ${cached ? sharedCoreVersion(cached) : 'none'}`,
-            `Confirm artist/label jobs: ${globalThis.BEATPORTDL_CONFIG.confirmLargeJobs ? 'yes' : 'no'}`,
             `Local-only downloads: ${globalThis.BEATPORTDL_CONFIG.localOnly ? 'yes' : 'no'}`,
             `Last update check: ${lastAttempt ? new Date(lastAttempt).toLocaleString() : 'never'}`,
         ];
         notify(details.join('\n'));
-    });
-
-    GM_registerMenuCommand('Toggle artist/label confirmation', () => {
-        const next = !globalThis.BEATPORTDL_CONFIG.confirmLargeJobs;
-        GM_setValue(CONFIRM_LARGE_JOBS_KEY, next);
-        notify(`Artist/label confirmation is now ${next ? 'enabled' : 'disabled'}.`);
     });
 
     GM_registerMenuCommand('Toggle local-only downloads', () => {

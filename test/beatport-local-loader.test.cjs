@@ -113,7 +113,7 @@ test('a private build seeds once; a repair survives reloads, older installs and 
     assert.equal(storage.get(STORAGE.pairingBuild), 101);
     assert(!JSON.stringify([...storage]).includes(seed), 'no copy of the stale seed');
     assert.equal(config.localOnly, true);
-    assert.equal(config.confirmLargeJobs, false);
+    assert.equal(storage.get('beatportLoader.confirmLargeJobs.v1'), false, 'the retired preference is left intact');
     assert.equal(storage.get('beatportLoader.wakeTransport.v1'), 'launchd');
 });
 
@@ -234,7 +234,8 @@ test('one offline cache starts once and retires the old copy without changing se
     assert.deepEqual(Object.fromEntries(h.storage), settings);
     h.menus.get('Show shared-core status')();
     assert.match(h.alerts.at(-1), /Active: 2\.1\.1\nCached: 2\.1\.1/);
-    assert.doesNotMatch(h.alerts.at(-1), /Rollback/);
+    assert.doesNotMatch(h.alerts.at(-1), /Rollback|artist\/label/i);
+    assert(!h.menus.has('Toggle artist/label confirmation'));
 });
 
 test('a warm update is cached for the next page without double execution', () => {
@@ -280,6 +281,33 @@ test('loader update metadata points to the loader, never the shared core', () =>
     assert.match(metadata, /@updateURL\s+https:\/\/raw\.githubusercontent\.com\/gusthedev\/beatport-local-downloader-userscript\/main\/beatport-local-loader\.user\.js/);
     assert.match(metadata, /@downloadURL\s+https:\/\/raw\.githubusercontent\.com\/gusthedev\/beatport-local-downloader-userscript\/main\/beatport-local-loader\.user\.js/);
     assert.doesNotMatch(metadata, /@(updateURL|downloadURL).*beatport-local-hazel\.user\.js/);
+});
+
+test('panel core check uses the loader cache, no popup, restart or helper request', t => {
+    const w = page(t);
+    let panel;
+    const attach = w.Element.prototype.attachShadow;
+    w.Element.prototype.attachShadow = function (options) { return panel = attach.call(this, options); };
+    w.alert = () => assert.fail('No popup expected');
+    const h = runLoader({browser:w, storageValues:{[STORAGE.source]:realCoreSource,[STORAGE.lastAttempt]:Date.now()}});
+    const button = panel.querySelector('[data-check-core]'), status = panel.querySelector('[data-core-status]');
+    const instance = w[Symbol.for('tm.beatportdl.local.instance')];
+    assert.equal(button.hidden,false);
+    assert.equal(h.requests.length,0);
+    button.click(); button.click();
+    assert.equal(h.requests.length,1);
+    assert(h.requests[0].url.startsWith(SHARED_SCRIPT_URL + '&tm_refresh='));
+    h.requests[0].onload({status:304});
+    assert.match(status.textContent,/current/);
+    button.click(); h.requests[1].onerror();
+    assert.match(status.textContent,/cached core remains active/);
+    button.click(); h.requests[2].onload({status:200,responseText:'invalid'});
+    assert.equal(h.storage.get(STORAGE.source),realCoreSource);
+    button.click(); h.requests[3].onload({status:200,responseText:core('2.9.9')});
+    assert.match(status.textContent,/2\.9\.9.*Reload/);
+    assert.equal(h.storage.get(STORAGE.source),core('2.9.9'));
+    assert.equal(w[Symbol.for('tm.beatportdl.local.instance')],instance);
+    assert.equal(button.disabled,false);
 });
 
 test('manual update bypasses local caches', () => {
