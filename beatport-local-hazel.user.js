@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.11
+// @version      2.1.12
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.11';
+    const CORE_VERSION = '2.1.12';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -1322,8 +1322,11 @@
             window.clearTimeout(expiry);
             if (!visible()) return;
             try {
-                const installed = newerInstallation(newerInstallation(runningLoader, observedLoader()), readInstall());
-                field('installed-loader').textContent = compareVersions(installed.version, runningLoader.version) > 0
+                // Resolve local evidence against this tab last: a lower version
+                // needs a later install date than the running version itself.
+                const local = newerInstallation(readInstall(), observedLoader());
+                const installed = newerInstallation(runningLoader, local);
+                field('installed-loader').textContent = compareVersions(installed.version, runningLoader.version) !== 0
                     ? 'Loader ' + installed.version + ' installed. Reload this tab to use it.' : '';
                 const record = GM_getValue(releaseKey, null);
                 button.disabled = !!pending(record);
@@ -1331,7 +1334,7 @@
                 const known = installation(record)?.version;
                 status.textContent = button.disabled ? 'Checking loader…'
                     : record?.failed || record?.owner ? 'Could not check GitHub.' + (known ? ' Last known release: ' + known + '.' : '')
-                    : !known ? '' : compareVersions(known, installed.version) > 0
+                    : !known ? '' : compareVersions(known, installed.version) > 0 && compareVersions(known, runningLoader.version) > 0
                         ? 'Loader ' + known + ' available. Check for updates in Tampermonkey.'
                         : 'Published loader: ' + known + '.';
             } catch { status.textContent = 'Loader check unavailable.'; button.disabled = false; }
@@ -1357,11 +1360,7 @@
         }
         try {
             const saved = readInstall();
-            // If install dates cannot order two versions, trust a fresh startup
-            // over historical storage. Resuming an old tab never writes here.
-            const undatedChange = saved && saved.version !== runningLoader.version &&
-                (!saved.lastModified || !runningLoader.lastModified || saved.lastModified === runningLoader.lastModified);
-            if (undatedChange || newerInstallation(saved, runningLoader) !== saved) GM_setValue(installedKey, runningLoader);
+            if (newerInstallation(saved, runningLoader) !== saved) GM_setValue(installedKey, runningLoader);
             for (const key of [installedKey,releaseKey]) GM_addValueChangeListener(key, render);
         } catch { /* Optional status hints must never block offline startup. */ }
         checkLoaderOnOpen = () => check(false);
@@ -1682,6 +1681,13 @@
             queueMessage(error.message);
         } finally {
             queuePolling = false;
+            // The action may have joined an older read or finished while hidden.
+            // Only a non-superseded follow-up settles its guard, even on error.
+            if (refreshAfterAction && !queueRefreshPending) {
+                for (const [id, phase] of pendingRetries) {
+                    if (phase === 'refresh') pendingRetries.delete(id);
+                }
+            }
             // Coalesce actions completed during the read into one fresh GET.
             // Suspension retains this intent until observation can resume.
             if (!document.hidden && !queuePageHidden && queueRefreshPending) return pollQueue();
@@ -1703,7 +1709,7 @@
         return pollQueue();
     }
 
-    const pendingRetries = new Set();
+    const pendingRetries = new Map();
     function retryPending(id) {
         const busy = id === '*' ? pendingRetries.size : pendingRetries.has(id) || pendingRetries.has('*');
         if (!busy) return false;
@@ -1714,7 +1720,7 @@
     async function panelAction(path, data = {}) {
         const retry = path === '/retry' ? data.id : path === '/retry-failed' ? '*' : null;
         if (retry && retryPending(retry)) return;
-        if (retry) pendingRetries.add(retry);
+        if (retry) pendingRetries.set(retry, 'sending');
         const navigation = navigationEpoch;
         try {
             const result = await queueAPI(path, data);
@@ -1726,10 +1732,12 @@
                 if (navigation === navigationEpoch && !document.hidden && !queuePageHidden) setView('queue');
                 showStatus('Transfer queued · original kept');
             }
+            if (retry) pendingRetries.set(retry, 'refresh');
             await refreshQueueAfterAction();
+        } catch (error) {
+            if (retry) pendingRetries.delete(retry);
+            queueMessage(error.message, true);
         }
-        catch (error) { queueMessage(error.message, true); }
-        finally { if (retry) pendingRetries.delete(retry); }
     }
 
     function clearAccountFields() {

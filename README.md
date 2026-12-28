@@ -4,7 +4,7 @@ This repository contains the public browser side of a local Beatport download qu
 
 ## On-demand macOS activation
 
-Core **2.1.11** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
+Core **2.1.12** supports the separately installed launch agent. Use private Swift helper **3.1.0** or newer for the full panel. Helper **3.1.3** adds independent retry logs, safer multi-file transfers and compact issue polling. The private installer opts a browser into this mode by saving `beatportLoader.wakeTransport.v1 = 'launchd'`; public updates preserve that preference. Installing the public userscript alone does not install or enable the launch agent.
 
 Only explicit actions use the activation socket at `127.0.0.1:17855`. Page-load discovery, queue polling and confirmed-download synchronization always use `127.0.0.1:17854`, which is available only while the helper runs. Opening Beatport, opening the queue panel, returning to a tab, or background retries cannot start the helper. The helper still exits after three idle minutes; status reads never extend that deadline. No helper process runs at login or remains alive between uses.
 
@@ -24,7 +24,7 @@ The panel starts collapsed near the top edge, away from the player. It can move 
 
 The collapsed button always names the destination for **new** requests. The panel remembers its side; changing the destination does not redirect existing jobs. Right-click a media button (or press Shift+F10 while focused) for a one-time choice without changing the default. Each destination shows its own action: retry the exact failed job after confirmation, show active status without submitting again, or start a new download. A failed transfer reuses the prepared file. If the job changes while the menu is open, reopen the menu to review it. Shift-click still copies the link. An explicitly confirmed repeat can bypass recent-file suppression, never duplicate active work or overwrite a stored file.
 
-Retries of the same job share one in-flight request per tab. Local and Venus retries remain independent. With helper **3.1.7** or newer, an already-handled retry from another browser refreshes the queue without starting more work. If the helper disconnects, active labels show **Last known**. Use **Start / reconnect** to refresh them; a cached failure can still be retried by its original ID.
+In each tab, a retry blocks overlapping retries of that job until the follow-up queue read finishes, even if an older read was pending or the tab was suspended. Local and Venus retries remain independent. With helper **3.1.7** or newer, an already-handled retry from another browser refreshes the queue without starting more work. If the helper disconnects, active labels show **Last known**. Use **Start / reconnect** to refresh them; a cached failure can still be retried by its original ID.
 
 - **Queue** shows the current phase, prepared file counts, grouped transfers and pending work. Move an item to the front, or cancel a job that has not started. Pause takes effect after the current job. **Transfer prepared files** stays available when idle and connected, even if the waiting jobs are on another page.
 - **Issues** includes all unresolved failures, even those hidden by clearing history. Retry one job, retry a prepared transfer without re-downloading it, or confirm Retry all. A red failure icon retries the original job after confirmation. Temporary network errors get at most two automatic retries; permission and credential failures do not enter that loop. Reviewing Issues acknowledges the full list, including more than 200 entries. A later failure of the same job alerts again.
@@ -33,7 +33,7 @@ Retries of the same job share one in-flight request per tab. Local and Venus ret
 
 **More → Loader settings** shows the loader running in this tab (including a private installer’s build suffix) and the active core. With an older or sleeping helper, open **Loader settings** directly in Downloads. Opening settings checks GitHub’s public `loader-version.txt` at most once an hour per installation. **Check loader now** bypasses the hour in the same tab. A failed check keeps the last known release. There is no background release polling, helper wake, automatic installation, or forced reload.
 
-**Available** means GitHub has a newer release; use Tampermonkey’s normal update command. **Installed · Reload** means this installation has actually reported a newer loader. For example, open another Beatport tab after a native update; an older tab running core 2.1.5 or later can then show the notice. Only the version and installation timestamp are shared for local installation detection. The anonymous request uses a fixed public URL, sends no page, pairing, or account data, and never executes the response. Cached startup still works offline.
+**Available** means GitHub has a release newer than both the running and installed loaders. **Installed · Reload** means Tampermonkey reported a different local version in this browser profile. After a downgrade, the higher-version tab shows this notice only if both installation dates confirm the lower version was installed later. Missing or tied dates favor the higher version, including private build numbers. Only the version and installation timestamp are shared for local installation detection. The anonymous request uses a fixed public URL, sends no page, pairing, or account data, and never executes the response. Cached startup still works offline.
 
 The updated helper advertises these capabilities. Older helpers retain the basic queue and recent history. A clock marks queued work; blue indicates activity, amber indicates a pending transfer, and red indicates an issue. **✓ᴸ** means a recorded local-only download. Hover or focus for status and the recorded destination(s).
 
@@ -93,7 +93,7 @@ Current versions on `main`:
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
 | Loader (`beatport-local-loader.user.js`) | **1.6.7** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.1.11** | Downloaded, validated, and cached by the loader. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.1.12** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -114,7 +114,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.7** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.11**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.12**. Other menu commands toggle artist/label confirmation, show the download panel, or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 

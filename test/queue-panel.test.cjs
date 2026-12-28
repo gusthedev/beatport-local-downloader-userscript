@@ -1753,23 +1753,67 @@ test('Settings distinguishes the active core, private loader build, available re
     assert.match(tab.notice(), /1\.6\.10 installed\. Reload/);
     assert.match(tab.q('[data-versions]').textContent, /Running loader 1\.6\.7\.100/);
     other.more(); assert(!other.clock.delays().includes(100)); // same installation, no second check
-    await releaseTab(t, storage, '1.6.7', 102); // intentional newer installation of an older version
+    const restored = await releaseTab(t, storage, '1.6.7.100', 102);
+    restored.more();
     storage.flush({reverse:true}); assert.equal(tab.notice(), '');
+    assert.equal(restored.notice(), '');
+    assert.match(other.notice(), /1\.6\.7\.100 installed\. Reload/);
+    assert.equal(other.message(), 'Published loader: 1.6.10.');
+    assert.match(restored.message(), /1\.6\.10 available/);
+    await releaseTab(t, storage, '1.6.10', 103);
+    other.w.dispatchEvent(new other.w.Event('pageshow'));
+    assert.equal(other.notice(), '');
     assert(tab.requests.every(r => r.method === 'GET')); assert.equal(tab.downloads.length, 0);
 });
 
-test('an undated loader update notifies open tabs but a fresh downgrade clears the reload notice', async t => {
+test('stale starts cannot erase a higher loader when dates are missing or tied', async t => {
     const storage = sharedStorage();
     const old = await releaseTab(t, storage, '1.6.7');
     old.more();
-    await releaseTab(t, storage, '1.6.8');
+    const higher = await releaseTab(t, storage, '1.6.8');
+    higher.more();
     storage.flush();
     assert.match(old.notice(), /1\.6\.8 installed/);
-    const restored = await releaseTab(t, storage, '1.6.7');
-    restored.more();
-    storage.flush({reverse:true});
-    assert.equal(restored.notice(), '');
-    assert.equal(old.notice(), '');
+    for (const stamp of [0,100]) {
+        const stale = await releaseTab(t, storage, '1.6.7', stamp);
+        stale.more();
+        storage.flush({reverse:true});
+        assert.match(stale.notice(), /1\.6\.8 installed/);
+        assert.match(old.notice(), /1\.6\.8 installed/);
+        assert.equal(higher.notice(), '');
+        await releaseTab(t, storage, '1.6.8', 100);
+    }
+    assert.deepEqual(storage.get('beatportLoader.observedInstall.v1'), {version:'1.6.8',lastModified:100});
+});
+
+test('only a later local date confirms a private build downgrade, even offline', async t => {
+    const h = await releaseTab(t, sharedStorage(), '1.6.7.75', 200);
+    h.more(); await h.clock.tick(100);
+    h.releases[0].onload({status:200,responseText:'1.6.6'}); await h.settle();
+    assert.equal(h.notice(),'');
+    for (const lastModified of [undefined,-1,100,200,300]) {
+        Object.assign(h.w.GM_info.script, {version:'1.6.7.60',lastModified});
+        h.w.dispatchEvent(new h.w.Event('focus'));
+        assert.equal(h.notice(),lastModified === 300 ? 'Loader 1.6.7.60 installed. Reload this tab to use it.' : '');
+    }
+    h.manual(); await h.clock.tick(100);
+    h.releases[1].onerror(); await h.settle();
+    assert.match(h.message(), /Could not check GitHub/);
+    assert.match(h.notice(), /1\.6\.7\.60 installed\. Reload/);
+    assert.equal(h.releases.length,2);
+});
+
+test('a saved downgrade needs dates on both installations and never follows a stale observation', async t => {
+    const storage = sharedStorage();
+    const dated = await releaseTab(t, storage, '1.6.10', 200);
+    const undated = await releaseTab(t, storage, '1.6.10');
+    dated.more(); undated.more();
+    for (const lastModified of [0,100,200,300]) {
+        dated.w.GM_setValue('beatportLoader.observedInstall.v1',{version:'1.6.9',lastModified});
+        storage.flush({reverse:true});
+        assert.equal(dated.notice().includes('Reload'),lastModified === 300);
+        assert.equal(undated.notice(),'');
+    }
 });
 
 test('overlapping Settings opens share an attempt, manual bypasses the hour, time passing alone never polls', async t => {
@@ -1857,6 +1901,79 @@ async function respondAction(h, index, status = 200) {
     request.onload({status, responseText:JSON.stringify(status === 200 ? {accepted:true} : {error:'Action refused'})});
     await h.settle();
 }
+
+for (const endpoint of ['/jobs','/summary']) {
+    for (const action of ['/retry','/retry-failed']) {
+        test(`retry guard: ${action} spans an older ${endpoint} and its follow-up`, async t => {
+            const h = setup(t, sharedStorage(), {deferJobs:true, deferActions:true});
+            const snapshot = updated => {
+                const job = trackJob('library','failed','work',updated);
+                return {jobs:[job], retryable_count:1, ...(endpoint === '/summary' ? {panel_version:2,issues:[job]} : {})};
+            };
+            await respondQueueRead(h,0,snapshot(1));
+            const reads = [], send = h.w.GM_xmlhttpRequest;
+            h.w.GM_xmlhttpRequest = request => {
+                if (request.method !== 'GET' || !request.url.endsWith(endpoint)) return send(request);
+                reads.push(h.requests.length);
+                h.requests.push(request);
+            };
+            h.open();
+            let prompts = 0;
+            h.w.confirm = () => { prompts++; return true; };
+            const all = h.q('[data-retry-failed]');
+            const target = action === '/retry' ? h.w.document.querySelector('article button') : all;
+            target.click(); await h.settle();
+            await respondAction(h,0);
+            for (let i = 0; i < 2; i++) {
+                assert.equal(reads.length,i + 1);
+                onceMenu(h,'library').click();
+                all.click(); await h.settle();
+                assert.equal(prompts,1);
+                assert.equal(actionPosts(h).length,1);
+                await respondQueue(h,reads[i],snapshot(i + 1));
+            }
+            target.click(); await h.settle();
+            assert.equal(prompts,2,'a fresh failure on the same job must be retryable');
+            assert.deepEqual(actionPosts(h).map(r=>new URL(r.url).pathname),[action,action]);
+        });
+    }
+}
+
+test('retry guard: a failed refresh releases only retries whose POST already finished', async t => {
+    const h = setup(t, sharedStorage(), {deferJobs:true, deferActions:true});
+    const failed = mode => trackJob(mode,'failed',mode);
+    await respondQueueRead(h,0,{jobs:[failed('local'),failed('library')]});
+    h.w.confirm = () => true;
+    const send = async mode => { onceMenu(h,mode).click(); await h.settle(); };
+    const ids = () => actionPosts(h).map(r=>JSON.parse(r.data).id);
+    await send('local');
+    await send('library');
+    await respondAction(h,0);
+    queueReads(h)[1].onerror(); await h.settle();
+    await send('library');
+    assert.deepEqual(ids(),['local','library']);
+    await send('local');
+    assert.deepEqual(ids(),['local','library','local']);
+    assert.equal(h.downloads.length,0);
+});
+
+test('retry guard: an accepted retry waits for the first refresh after page restore', async t => {
+    const h = setup(t, sharedStorage(), {deferJobs:true, deferActions:true});
+    await respondQueueRead(h,0,{jobs:[trackJob('library','failed','work')]});
+    h.w.confirm = () => true;
+    const icon = h.w.document.querySelector('article button');
+    icon.click(); await h.settle();
+    h.w.dispatchEvent(new h.w.PageTransitionEvent('pagehide',{persisted:true}));
+    await respondAction(h,0);
+    assert.equal(queueReads(h).length,1);
+    h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow',{persisted:true}));
+    assert.equal(queueReads(h).length,2);
+    icon.click(); await h.settle();
+    assert.equal(actionPosts(h).length,1);
+    await respondQueueRead(h,1,{jobs:[trackJob('library','failed','work',2)]});
+    icon.click(); await h.settle();
+    assert.equal(actionPosts(h).length,2);
+});
 
 test('successful retry during a pending read drains a fresh queue read after stale idle completion', async t => {
     const h = setup(t, sharedStorage(), {deferJobs:true}), clock = queueClock(h);
