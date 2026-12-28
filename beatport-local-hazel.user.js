@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.12
-// @description  Adds local BeatportDL buttons for tracks, releases, playlists, charts, labels, and artists.
+// @version      2.1.13
+// @description  Adds local BeatportDL buttons for tracks, releases, playlists, and charts.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
 // @match        https://beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.12';
+    const CORE_VERSION = '2.1.13';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -130,7 +130,6 @@
     const ICON_CLASS = 'tm-beatportdl-local-icon';
     const TITLE_ICON_CLASS = 'tm-beatportdl-page-title-icon';
     const TITLE_WRAP_CLASS = 'tm-beatportdl-page-title-wrap';
-    const LABEL_PARENT_CLASS = 'tm-beatportdl-label-parent';
     const ACTION_MARQUEE_CLASS = 'tm-beatportdl-action-marquee';
     const MARQUEE_COPY_SELECTOR = '[data-testid="marquee-pseudo"]';
     // Current player landmarks and shared rows across Beatport page types.
@@ -210,7 +209,6 @@
     const JOB_DEBOUNCE_MS = 1500;
     const FEEDBACK_MS = 2500;
     const OBJECT_URL_LIFETIME_MS = 10000;
-    const confirmedLargeJobs = new Set();
     const feedbackTimers = new WeakMap();
     const objectUrlTimers = new Map();
     const recentJobs = new Map();
@@ -229,7 +227,11 @@
         return value?.nodeType === 1;
     }
 
-    function getBeatportMediaUrl(value) {
+    function isCatalogType(type) {
+        return type === 'artist' || type === 'label';
+    }
+
+    function getBeatportMediaUrl(value, { allowCatalog = false } = {}) {
         try {
             if (typeof value !== 'string') return null;
             const href = value.trim();
@@ -245,6 +247,8 @@
             }
 
             const type = libraryPlaylistMatch ? 'playlist' : publicMatch[1];
+            // Catalogs are only eligible in explicitly confirmed pasted batches.
+            if (!allowCatalog && isCatalogType(type)) return null;
             const id = libraryPlaylistMatch ? libraryPlaylistMatch[1] : publicMatch[2];
 
             url.protocol = 'https:';
@@ -368,8 +372,7 @@
         // Link and page-title controls both follow the text they describe.
         // Keep that context here so submission refreshes cannot overwrite it.
         const name = text || mediaText(icon.previousElementSibling) || media.id;
-        const description = media.type === 'artist' || media.type === 'label' ? `${media.type} catalog`
-            : media.type === 'release' ? 'full release' : media.type;
+        const description = media.type === 'release' ? 'full release' : media.type;
         const download = `${description} ${name} for local FLAC download`;
         const action = downloaded ? `Downloaded ${new Date(downloaded).toLocaleString()}; queue ${download} again`
             : when ? `Submitted ${new Date(when).toLocaleString()} (download not confirmed); queue ${download} again`
@@ -477,17 +480,6 @@
         }, FEEDBACK_MS * 2);
     }
 
-    function confirmLargeJob(media) {
-        if (!['artist', 'label'].includes(media?.type) || loaderConfig.confirmLargeJobs === false) return true;
-        const key = mediaKey(media);
-        if (confirmedLargeJobs.has(key)) return true;
-        const accepted = typeof window.confirm !== 'function' || window.confirm(
-            `Queue this entire ${media.type} catalog? This can create a large BeatportDL job.`
-        );
-        if (accepted) confirmedLargeJobs.add(key);
-        return accepted;
-    }
-
     function copyMediaUrl(media, icon) {
         try {
             if (typeof GM_setClipboard === 'function') GM_setClipboard(media.url, 'text');
@@ -525,7 +517,7 @@
         const sameDestination = downloaded && (!flags || flags & (mode === 'local' ? 1 : 2));
         if (sameDestination && !window.confirm('This item was already downloaded. Download again?')) return;
         if (!downloaded && submissionTime(media) && !window.confirm(`This item was submitted in the last ${SUBMISSION_DAYS} days. Submit again?`)) return;
-        if (confirmLargeJob(media)) submitDownloadJob(media, icon, mode, !!sameDestination);
+        submitDownloadJob(media, icon, mode, !!sameDestination);
     }
 
     function createSafariMouseActivation(icon) {
@@ -606,14 +598,6 @@
         }
     }
 
-    function updateLabelParent(parent) {
-        if (!parent?.classList) return;
-        const hasLabelIcon = Array.from(parent.children || []).some((child) => (
-            child.classList?.contains(ICON_CLASS) && child.classList.contains('tm-beatportdl-label-icon')
-        ));
-        parent.classList.toggle(LABEL_PARENT_CLASS, hasLabelIcon);
-    }
-
     function updateActionMarquee(parent) {
         const marquee = parent?.closest?.('[data-testid="marquee-parent"]');
         if (!marquee) return;
@@ -627,7 +611,6 @@
         const parent = icon.parentElement;
         clearFeedback(icon);
         icon.remove();
-        updateLabelParent(parent);
         updateActionMarquee(parent);
         if (icon === activeTitleIcon) {
             activeTitleIcon = null;
@@ -764,8 +747,6 @@
         for (const [link, { media, text }] of selected) {
             stale.delete(link.nextElementSibling);
             const icon = mediaButton(link, media, 'link', text);
-            icon.classList.toggle('tm-beatportdl-label-icon', media.type === 'label');
-            updateLabelParent(icon.parentElement);
             updateActionMarquee(icon.parentElement);
         }
         stale.forEach(removeIcon);
@@ -970,8 +951,6 @@
             .${ICON_CLASS}:disabled { cursor: wait; }
             .${ICON_CLASS}.tm-beatportdl-local-queued { background: #ffffff; opacity: 1; }
             .${ICON_CLASS}.tm-beatportdl-local-error { background: #ff6b6b; opacity: 1; }
-            .${ICON_CLASS}[data-tm-beatport-media-key^="artist:"],
-            .${ICON_CLASS}[data-tm-beatport-media-key^="label:"] { opacity:.55; background:#b1c7bc; }
             .${ICON_CLASS}[data-job="waiting_venus"] { color:#271900!important;background:#ffc65a;opacity:1; }
             .${ICON_CLASS}[data-job="failed"] { background:#ff8179;opacity:1; }
             .${ICON_CLASS}[data-job="queued"],.${ICON_CLASS}[data-job="processing"],.${ICON_CLASS}[data-job="downloading"] { background:#c4e3ff;opacity:1; }
@@ -985,10 +964,6 @@
                 align-self: auto; left: var(--tm-beatportdl-title-left) !important; margin: 0 !important;
                 position: absolute !important; top: var(--tm-beatportdl-title-top) !important; z-index: 2;
             }
-            .${LABEL_PARENT_CLASS} {
-                align-items: center !important; display: flex !important; flex-flow: row nowrap !important;
-            }
-            .${LABEL_PARENT_CLASS} > a { flex: 0 1 auto !important; min-width: 0 !important; width: auto !important; }
             /* Keep action-bearing text stationary and truncate names, not their
                buttons. Never change the waveform, artwork, or player controls. */
             .${ACTION_MARQUEE_CLASS} { display: block !important; overflow: hidden !important; }
@@ -996,9 +971,6 @@
             .${ACTION_MARQUEE_CLASS} > :not(${MARQUEE_COPY_SELECTOR}) {
                 display: flex !important; align-items: center; width: 100% !important; min-width: 0 !important;
                 animation: none !important; transform: none !important;
-            }
-            .${ACTION_MARQUEE_CLASS} [class*="Player_artists__"] {
-                display: flex !important; align-items: center; width: 100%; min-width: 0;
             }
             .${ACTION_MARQUEE_CLASS} a {
                 flex: 0 1 auto !important; min-width: 0 !important; overflow: hidden !important;
@@ -1790,7 +1762,7 @@
         let duplicates = 0;
         for (const [index, line] of input.value.split(/\r?\n/).entries()) {
             if (!line.trim()) continue;
-            const media = /^https?:\/\//i.test(line.trim()) && getBeatportMediaUrl(line);
+            const media = /^https?:\/\//i.test(line.trim()) && getBeatportMediaUrl(line, { allowCatalog: true });
             if (!media || media.id.length > 20) { invalid.push(index + 1); continue; }
             if (unique.has(mediaKey(media))) duplicates++;
             else unique.set(mediaKey(media), media);
@@ -1800,7 +1772,7 @@
         if (!unique.size || unique.size > 5000) {
             summary.textContent = problems || 'Supply 1–5000 Beatport links.'; return;
         }
-        if ((invalid.length || [...unique.values()].some(m => m.type === 'artist' || m.type === 'label')) &&
+        if ((invalid.length || [...unique.values()].some(m => isCatalogType(m.type))) &&
             !window.confirm([problems,'Queue ' + unique.size + ' valid links, including any entire catalogs?'].filter(Boolean).join(' '))) return;
         const mode = loaderConfig.localOnly ? 'local' : 'library';
         add.disabled = input.disabled = true;

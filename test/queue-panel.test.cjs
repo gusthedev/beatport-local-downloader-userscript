@@ -336,6 +336,21 @@ test('one-time stale menu cannot replace a retry with a new download or a differ
     assert.equal(onceMenu(h,'library').textContent,'Download to Venus');
 });
 
+test('manually pasted catalogs always require confirmation even with the legacy icon prompt disabled',async t=>{
+    const h=enhanced(t,{},(path,r)=>path==='/jobs'&&r.method==='POST'?{added:2}:null);
+    await h.settle();
+    h.w.BEATPORTDL_CONFIG.confirmLargeJobs=false;
+    const urls=['https://www.beatport.com/artist/example/1','https://www.beatport.com/label/example/2'];
+    h.q('[data-links]').value=urls.join('\n');
+    let prompts=0;
+    h.w.confirm=message=>{assert.match(message,/entire catalogs/);return ++prompts===2;};
+    const submissions=()=>h.requests.filter(r=>r.method==='POST'&&r.url.endsWith('/jobs'));
+    h.q('[data-add]').click();await h.settle();
+    assert.equal(submissions().length,0);
+    h.q('[data-add]').click();await h.settle();
+    assert.deepEqual(submissions().map(r=>JSON.parse(r.data).urls),[urls]);
+});
+
 test('batch counts distinct media, saved items, duplicates and rejected lines',async t=>{
     const h=enhanced(t,{},(path,r)=>path==='/jobs'&&r.method==='POST'
         ? {added:1,outcomes:{'track:123':'queued','track:456':'saved'}}:null);
