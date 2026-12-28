@@ -100,6 +100,83 @@ function enhanced(t,initial={},respond=()=>null,storage=sharedStorage()) {
     return {...h,data};
 }
 
+test('older loaders keep queue access with a manual menu hint instead of a dead core button', async t=>{
+    const h=enhanced(t);
+    await h.settle();
+    assert.equal(h.q('[data-check-core]').hidden,true);
+    assert.match(h.q('[data-core-status]').textContent,/Tampermonkey/);
+});
+
+test('a resolved History failure cannot retry again while the replacement page is outstanding',async t=>{
+    const job={...trackJob('library','failed','work'),error:'failed',failure_version:'101'};
+    const h=enhanced(t,{issues:[job],retryable_count:1,history_count:1},p=>p==='/browse'?{jobs:[job],more:false}:null);
+    await h.settle();
+    h.q('[data-view=history]').click(); await h.settle();
+    const later=[],send=h.w.GM_xmlhttpRequest;
+    h.w.GM_xmlhttpRequest=r=>r.url.endsWith('/browse')?later.push(r):send(r);
+    const retry=h.q('[data-history-jobs] button');
+    Object.assign(h.data,{jobs:[trackJob('library','queued','work')],current_count:1,issues:[],retryable_count:0,history_count:0});
+    retry.click(); await h.settle();
+    assert.equal(later.length,1);
+    retry.click(); await h.settle();
+    assert.deepEqual(h.requests.filter(r=>r.url.endsWith('/retry')).map(r=>JSON.parse(r.data)),[{id:'work',failure_version:'101'}]);
+    later[0].onload({status:200,responseText:'{"jobs":[],"more":false}'});
+    await h.settle(); assert(!retry.isConnected);
+});
+
+test('failure versions bind retries to the displayed issue, including menu and bulk retries',async t=>{
+    const job={...trackJob('library','failed','work'),error:'failed',failure_version:'103'};
+    const h=enhanced(t,{issues:[job],retryable_count:1,issues_revision:'c'.repeat(64)});
+    await h.settle();h.w.confirm=()=>true;
+    const choice=onceMenu(h,'library');
+    job.failure_version='104'; h.data.issues_revision='d'.repeat(64);
+    h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));await h.settle();
+    choice.click();await h.settle();
+    assert.equal(actionPosts(h).length,0);
+    h.w.document.querySelector('article button').click();await h.settle();
+    h.q('[data-view=issues]').click(); h.q('[data-retry-failed]').click(); await h.settle();
+    assert.deepEqual(actionPosts(h).map(r=>JSON.parse(r.data)),[{id:'work',failure_version:'104'},{issues_revision:'d'.repeat(64)}]);
+});
+
+test('progress churn coalesces behind a slow page without starving it or reviving it after navigation',async t=>{
+    const job={...trackJob('library','downloading','work'),title:'First'};
+    const h=enhanced(t,{current_count:61,jobs:[job],active:true},p=>p==='/browse'?{jobs:[job],more:true}:null);
+    await h.settle();
+    const pending=[],send=h.w.GM_xmlhttpRequest;
+    h.w.GM_xmlhttpRequest=r=>r.url.endsWith('/browse')?pending.push(r):send(r);
+    h.q('[data-next]').click(); await h.settle();
+    for(let i=1;i<=4;i++){
+        job.detail=i+' loaded';
+        h.w.document.dispatchEvent(new h.w.Event('visibilitychange'));await h.settle();
+    }
+    assert.equal(pending.length,1);
+    const reply=(r,title)=>r.onload({status:200,responseText:JSON.stringify({jobs:[{...job,id:'31',title}],more:true})});
+    reply(pending[0],'Second page'); await h.settle();
+    assert.equal(h.q('[data-page]').textContent,'Page 2');
+    assert.equal(h.q('[data-jobs] strong').textContent,'Second page');
+    assert.equal(pending.length,2);
+    h.q('[data-view=history]').click();await h.settle();
+    reply(pending[2],'History'); reply(pending[1],'Obsolete'); await h.settle();
+    assert.equal(h.q('[data-history-jobs] strong').textContent,'History');
+    assert.equal(h.q('[data-jobs] strong').textContent,'Second page');
+});
+
+test('mixed album counts and cross-tab Venus delivery update independent of Beatport links',async t=>{
+    const storage=sharedStorage();
+    const mixed={id:'album',title:'Album',mode:'library',files:2,complete:2,local_complete:1,state:'completed'};
+    const local={id:'song',title:'Song',mode:'local',state:'completed',can_send:true,media_key:'track:999'};
+    const h=enhanced(t,{history_count:2},p=>p==='/browse'?{jobs:[mixed,local],more:false}:null,storage);
+    await h.settle(); h.q('[data-view=history]').click(); await h.settle();
+    assert.equal(h.q('[data-history-jobs] article div').textContent,'1 to Venus · 1 local');
+    const send=h.q('[data-history-jobs] button');
+    assert.equal(send.hidden,false);
+    const tab=setup(t,storage);
+    tab.w.GM_setValue('beatport.destinations.v1.track:999',3);storage.flush();
+    assert.equal(send.hidden,true);
+    send.click();await h.settle();
+    assert(!h.requests.some(r=>r.url.endsWith('/send-to-venus')));
+});
+
 test('a zero-add result is not marked submitted or misreported as queued',async t=>{
     const storage=sharedStorage();
     const h=enhanced(t,{},(path,r)=>path==='/jobs' && r.method==='POST'

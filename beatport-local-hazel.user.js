@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.13
+// @version      2.1.14
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, and charts.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.13';
+    const CORE_VERSION = '2.1.14';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -185,7 +185,7 @@
                 // latest update and a stable ID, never the order of the rows.
                 if (old && jobRank[old.status] > jobRank[status]) continue;
                 if (old?.status === status && (old.updated > updated || (old.updated === updated && old.id >= id))) continue;
-                entry[mode] = {id, mode, status, state:job.state, updated};
+                entry[mode] = {id, mode, status, state:job.state, updated, failure_version:job.failure_version};
                 next.set(job.media_key, entry);
             }
         }
@@ -367,7 +367,8 @@
         icon.dataset.saved = ['', 'Local only', 'Venus', 'Local and Venus'][flags];
         if (!feedbackTimers.has(icon) && !icon._sending) {
             icon.disabled = false;
-            icon.textContent = mark || (downloaded ? (flags === 1 ? '✓ᴸ' : '✓') : when ? '↻' : '⇩');
+            const symbol = mark || (downloaded ? (flags === 1 ? '✓ᴸ' : '✓') : when ? '↻' : '⇩');
+            if (icon.textContent !== symbol) icon.textContent = symbol;
         }
         // Link and page-title controls both follow the text they describe.
         // Keep that context here so submission refreshes cannot overwrite it.
@@ -504,7 +505,7 @@
         const issue = override ? entry?.[mode] : displayedJob(entry);
         if (issue?.status === 'failed') {
             if (issue.id && (issue.state === 'failed' || issue.state === 'waiting_venus')) {
-                if (!retryPending(issue.id) && window.confirm(jobLabel(issue) + '?')) panelAction('/retry',{id:issue.id});
+                if (!retryPending(issue.id) && window.confirm(jobLabel(issue) + '?')) retryJob(issue);
             } else showStatus('Open the queue to check this failed job before retrying.', false);
             return;
         }
@@ -1275,7 +1276,7 @@
         return panelFields.get(name);
     }
     let view = 'queue', navigationEpoch = 0, browseEpoch = 0, browsePage = 0, browseKey = '', searchTimer;
-    let pendingIcon = null;
+    let pendingIcon = null, pendingBrowse = null;
     const modernQueue = () => queueLastSnapshot?.panel_version >= 2;
 
     let checkLoaderOnOpen;
@@ -1285,6 +1286,16 @@
         const visible = () => settings.open && !settings.hidden && !field('panel').hidden && !document.hidden;
         const readInstall = () => installation(GM_getValue(installedKey, null));
         field('versions').textContent = 'Running loader ' + (runningLoader?.version || 'unknown') + ' · Active core ' + CORE_VERSION;
+        const coreButton = field('check-core'), coreStatus = field('core-status');
+        coreButton.hidden = typeof loaderConfig.checkSharedCore !== 'function';
+        if (coreButton.hidden) coreStatus.textContent = 'Use Tampermonkey to check the shared core, or update the loader for an in-panel check.';
+        else coreButton.addEventListener('click', () => {
+            coreButton.disabled = true;
+            coreStatus.textContent = 'Checking shared core…';
+            const report = message => { coreStatus.textContent = message; coreButton.disabled = false; };
+            try { loaderConfig.checkSharedCore(report); }
+            catch { report('Could not check the shared core. Try again.'); }
+        });
         button.disabled = !runningLoader;
         if (!runningLoader) { checkLoaderOnOpen = () => {}; return; }
         const lease = 20_000;
@@ -1345,7 +1356,8 @@
 
     function destinationChanged(selection, mode) {
         const shown = selection.jobs?.[mode], current = jobStates.get(selection.key)?.[mode];
-        return shown?.id !== current?.id || shown?.status !== current?.status || shown?.state !== current?.state;
+        return shown?.id !== current?.id || shown?.status !== current?.status || shown?.state !== current?.state
+            || shown?.failure_version !== current?.failure_version;
     }
 
     function renderDestinationChoices() {
@@ -1393,7 +1405,9 @@
         mode.textContent = job.mode === 'local' || job.local_exception ? 'Local only' : 'Venus library';
         const state = document.createElement('div');
         const delivery = job.mode === 'local' || job.local_exception ? 'locally' : 'to Venus';
-        const count = job.complete + '/' + job.files + (job.files === 1 ? ' file' : ' files') + ' delivered ' + delivery;
+        const count = job.local_complete > 0
+            ? (job.complete - job.local_complete) + ' to Venus · ' + job.local_complete + ' local'
+            : job.complete + '/' + job.files + (job.files === 1 ? ' file' : ' files') + ' delivered ' + delivery;
         state.textContent = job.state === 'completed' && job.files > 0 && job.label !== 'Duplicate'
             ? (modernQueue() && job.files === 1 ? job.label : count) : job.label;
         const detail = document.createElement('small');
@@ -1417,12 +1431,20 @@
         function action(label, path, confirmText) {
             const button = document.createElement('button'); button.textContent = label;
             button.addEventListener('click', async () => {
+                if (path === '/send-to-venus' && destinationFlags(job.media_key) & 2) {
+                    button.hidden = true;
+                    return;
+                }
                 if (confirmText && !window.confirm(confirmText)) return;
                 button.disabled = true;
-                try { await panelAction(path, {id:job.id}); }
+                try {
+                    if (path === '/retry') await retryJob(job);
+                    else await panelAction(path, {id:job.id});
+                }
                 finally { button.disabled = false; }
             });
             row.append(button);
+            return button;
         }
         if (job.state === 'failed' || job.state === 'waiting_venus' && job.error) {
             action(job.state === 'waiting_venus' ? 'Retry transfer' : 'Retry this job', '/retry');
@@ -1431,17 +1453,43 @@
             action('Move to front','/first');
             if (job.can_cancel) action('Cancel','/cancel','Remove this pending job? No files will be deleted.');
         }
-        if (job.can_send && !(destinationFlags(job.media_key) & 2)) {
-            action('Send to Venus','/send-to-venus','Send the verified M4A to Venus and keep your local copy?');
+        if (job.can_send) {
+            const send = action('Send to Venus','/send-to-venus','Send the verified M4A to Venus and keep your local copy?');
+            row._updateSend = () => { send.hidden = !!(destinationFlags(job.media_key) & 2); };
+            row._mediaKey = job.media_key;
+            row._updateSend();
         }
         row.dataset.state = job.state;
         return row;
+    }
+
+    // Only watch destinations on the rendered History page; a row may have
+    // no corresponding Beatport link and can change without a new snapshot.
+    const historyListeners = new Map();
+    function watchHistoryDestinations(list) {
+        const keys = new Set();
+        for (const row of list.children) {
+            if (!row._mediaKey) continue;
+            row._updateSend();
+            keys.add(row._mediaKey);
+        }
+        if (typeof GM_addValueChangeListener !== 'function' || typeof GM_removeValueChangeListener !== 'function') return;
+        for (const [key, listener] of historyListeners) {
+            if (!keys.has(key)) { GM_removeValueChangeListener(listener); historyListeners.delete(key); }
+        }
+        for (const key of keys) {
+            if (historyListeners.has(key)) continue;
+            historyListeners.set(key, GM_addValueChangeListener(DEST_PREFIX + key, () => {
+                for (const row of list.children) if (row._mediaKey === key) row._updateSend();
+            }));
+        }
     }
 
     // Preserve focus, scroll and event handlers across identical snapshots.
     function renderRows(list, jobs, empty) {
         if (!jobs.length) {
             if (list.childElementCount || list.textContent !== empty) list.textContent = empty;
+            if (list === field('history-jobs')) watchHistoryDestinations(list);
             return;
         }
         if (!list.childElementCount) list.textContent = '';
@@ -1460,6 +1508,7 @@
             existing.delete(id);
         });
         for (const row of existing.values()) row.remove();
+        if (list === field('history-jobs')) watchHistoryDestinations(list);
     }
 
     function historyFilters() {
@@ -1474,16 +1523,26 @@
         // Keep the helper's request shape without reading hidden History controls in Queue.
         const filters = view === 'history' ? historyFilters() : {query:'', mode:'', from:0, until:0, archive:false};
         const data = {view, offset:browsePage * 30, ...filters};
-        const key = JSON.stringify([data, snapshot.history_count, snapshot.current_count, snapshot.download_revision,
-            view === 'queue' ? snapshot.jobs : snapshot.issues?.map(j=>[j.id,j.updated])]);
+        const request = JSON.stringify(data);
+        const key = JSON.stringify(view === 'queue'
+            ? [request, snapshot.current_count, snapshot.jobs]
+            : [request, snapshot.history_count, snapshot.download_revision, snapshot.issues_revision ?? snapshot.issues?.map(j=>[j.id,j.updated])]);
+        // Progress can change faster than /browse completes. Allow this page to
+        // paint, then coalesce intervening observations into one trailing read.
+        // A different page, filter, view or action still supersedes it at once.
+        if (pendingBrowse?.epoch === browseEpoch && pendingBrowse.request === request) {
+            pendingBrowse.trailing = key !== browseKey;
+            return;
+        }
         if (key === browseKey) return;
         browseKey = key;
         const epoch = ++browseEpoch;
+        const pending = pendingBrowse = {epoch, request, trailing:false};
         const list = field(view === 'queue' ? 'jobs' : 'history-jobs');
         try {
             const result = await helperRequest('/browse',data,()=>false);
             if (epoch !== browseEpoch) return;
-            if (!result.jobs.length && browsePage) { browsePage--; return browse(snapshot); }
+            if (!result.jobs.length && browsePage) { browsePage--; return browse(queueLastSnapshot); }
             renderRows(list,result.jobs,'No matching downloads.');
             field('previous').disabled = !browsePage;
             field('next').disabled = !result.more;
@@ -1491,6 +1550,11 @@
             field('pages').hidden = !result.more && !browsePage;
         } catch (error) {
             if (epoch === browseEpoch) { browseKey = ''; queueMessage(error.message,true); }
+        } finally {
+            if (pendingBrowse === pending) {
+                pendingBrowse = null;
+                if (pending.trailing && epoch === browseEpoch && queueLastSnapshot) browse(queueLastSnapshot);
+            }
         }
     }
 
@@ -1689,6 +1753,18 @@
         return true;
     }
 
+    function retryJob(job) {
+        // An old History or paginated Queue row can outlive the summary
+        // that resolved its failure. Never reinterpret it as a new retry.
+        const issues = queueLastSnapshot?.issues;
+        if (Array.isArray(issues) && !issues.some(current => current.id === job.id &&
+            (!job.failure_version || current.failure_version === job.failure_version))) {
+            showStatus('Job changed. Check Issues before retrying.', false);
+            return;
+        }
+        return panelAction('/retry', {id:job.id, failure_version:job.failure_version});
+    }
+
     async function panelAction(path, data = {}) {
         const retry = path === '/retry' ? data.id : path === '/retry-failed' ? '*' : null;
         if (retry && retryPending(retry)) return;
@@ -1697,7 +1773,8 @@
         try {
             const result = await queueAPI(path, data);
             if (retry && result?.accepted === false) {
-                showStatus(retry === '*' ? 'No failed jobs left to retry.' : 'This job no longer needs retrying.');
+                showStatus(data.failure_version || data.issues_revision ? 'Queue changed or already active. Check Issues.'
+                    : retry === '*' ? 'No failed jobs left to retry.' : 'This job no longer needs retrying.');
             }
             browseKey = ''; browseEpoch++;
             if (path === '/send-to-venus') {
@@ -1906,6 +1983,7 @@
             <div data-pages hidden><button data-previous>Previous</button><span data-page></span><button data-next>Next</button></div>
             <details data-loader-settings><summary>Loader settings</summary>
               <small data-versions></small><small data-installed-loader role="status"></small>
+              <button type="button" data-check-core>Check shared core now</button><small data-core-status role="status"></small>
               <button type="button" data-check-loader>Check loader now</button><small data-loader-status role="status"></small>
             </details>
             <div data-settings>
@@ -1951,7 +2029,8 @@
         field('retry-failed').addEventListener('click', () => {
             if (retryPending('*')) return;
             const count = queueLastSnapshot?.retryable_count || 0;
-            if (count && window.confirm(`Retry ${count} failed job(s), including older failures in saved history? Each keeps its original destination and resumes from its saved stage. Finished files will not be downloaded again.`)) panelAction('/retry-failed');
+            const issues_revision = queueLastSnapshot?.issues_revision;
+            if (count && window.confirm(`Retry ${count} failed job(s), including older failures in saved history? Each keeps its original destination and resumes from its saved stage. Finished files will not be downloaded again.`)) panelAction('/retry-failed', {issues_revision});
         });
         field('auto-pair').addEventListener('click', requestBrowserPairing);
         field('repair-pair').addEventListener('click', requestBrowserPairing);
