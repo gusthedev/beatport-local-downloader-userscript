@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local Download Loader
 // @namespace    local.beatportdl.hazel.loader
-// @version      1.6.8
+// @version      1.7.0
 // @description  Loads the shared Beatport userscript maintained on GitHub.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -52,7 +52,23 @@
         }
         if (numbered && (!known || rotation)) GM_setValue(PAIRING_BUILD_KEY, build);
     }
-    applyInstallerPairing();
+    // A private enrollment may provision one device-specific queue. Never
+    // derive an origin from the page, a URL parameter, or a server response.
+    const profile = GM_getValue('beatportLoader.remoteQueue.v1', null);
+    let remoteQueue;
+    if (profile !== null) {
+        if (typeof profile?.baseURL !== 'string'
+            || !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\/v1$/.test(profile.baseURL)
+            || typeof profile.token !== 'string' || !/^[a-f0-9]{64}$/.test(profile.token)) {
+            GM_registerMenuCommand('Repair queue connection', () =>
+                window.alert('Remote configuration is invalid. Repeat private enrollment. No jobs were sent.'));
+            console.error('[Beatport loader] Invalid remote queue profile; local fallback disabled.');
+            return;
+        }
+        remoteQueue = Object.freeze({baseURL: profile.baseURL, token: profile.token});
+    } else {
+        applyInstallerPairing();
+    }
 
     const modeListeners = new Set();
     function announceMode() { modeListeners.forEach(callback => callback()); }
@@ -61,8 +77,9 @@
     }
     globalThis.BEATPORTDL_CONFIG = Object.freeze({
         helperEnabled: true,
-        getHelperToken() { return GM_getValue(HELPER_TOKEN_KEY, ''); },
-        setHelperToken(value) { GM_setValue(HELPER_TOKEN_KEY, value); },
+        remoteQueue,
+        getHelperToken() { return remoteQueue ? '' : GM_getValue(HELPER_TOKEN_KEY, ''); },
+        setHelperToken(value) { if (!remoteQueue) GM_setValue(HELPER_TOKEN_KEY, value); },
         checkSharedCore(report) { checkForSharedCoreUpdate({manual:true, report}); },
         setLocalOnly(value) {
             GM_setValue(LOCAL_ONLY_KEY, value === true);
@@ -111,6 +128,10 @@
         if (metadataValue(source, 'name') !== 'Beatport Local FLAC Download (Hazel)') return false;
         if (metadataValue(source, 'namespace') !== 'local.beatportdl.hazel') return false;
         if (!/^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/.test(metadataValue(source, 'version'))) return false;
+        if (remoteQueue) {
+            const [major, minor] = sharedCoreVersion(source).split('.').map(Number);
+            if (!(major > 2 || (major === 2 && minor >= 2))) return false;
+        }
 
         try {
             new Function(source);
@@ -306,15 +327,17 @@
         const details = [
             `Active: ${activeSource ? sharedCoreVersion(activeSource) : 'none'}`,
             `Cached: ${cached ? sharedCoreVersion(cached) : 'none'}`,
-            `Local-only downloads: ${globalThis.BEATPORTDL_CONFIG.localOnly ? 'yes' : 'no'}`,
+            remoteQueue ? `New jobs: ${globalThis.BEATPORTDL_CONFIG.localOnly ? 'iCloud Drive' : 'Venus'}`
+                : `Local-only downloads: ${globalThis.BEATPORTDL_CONFIG.localOnly ? 'yes' : 'no'}`,
             `Last update check: ${lastAttempt ? new Date(lastAttempt).toLocaleString() : 'never'}`,
         ];
         notify(details.join('\n'));
     });
 
-    GM_registerMenuCommand('Toggle local-only downloads', () => {
+    GM_registerMenuCommand(remoteQueue ? 'Switch Venus / iCloud Drive' : 'Toggle local-only downloads', () => {
         const next = !globalThis.BEATPORTDL_CONFIG.localOnly;
         globalThis.BEATPORTDL_CONFIG.setLocalOnly(next);
+        if (remoteQueue) return notify(`New jobs will go to ${next ? 'iCloud Drive' : 'Venus'}.`);
         notify(next
             ? 'Local-only downloads are enabled. New jobs will be converted and left in the local-only Downloads folder.'
             : 'Local-only downloads are disabled. New jobs will use the normal library workflow.');

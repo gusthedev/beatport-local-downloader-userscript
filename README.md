@@ -1,6 +1,14 @@
 # Beatport Local Download Userscript
 
-This repository contains the public browser side of a local Beatport download queue. Loader **1.6.3 or newer is required**: the browser sends jobs directly to a privately paired on-demand helper. Upgraded local installations use macOS launchd to wake the helper without downloading a trigger file. Existing Hazel installations remain supported until explicitly migrated. The old browser-generated per-download TXT workflow has been retired; manually supplied TXT batches and retry files remain supported by the local queue.
+This repository contains the public browser side of the Beatport queue. Existing on-demand installations keep their local helper (loader 1.6.3+). A privately enrolled remote client requires **loader 1.7.0 and core 2.2.0**. Installing a public update does not enroll, migrate, or start a server.
+
+## Remote queue
+
+- A private administrator provisions an exact HTTPS origin with a `/v1` base, a device-specific queue key and permission for that hostname in Tampermonkey. Do not use a wildcard permission. The loader reads the private `beatportLoader.remoteQueue.v1` value from userscript storage. Never put a profile in a URL or share it with a page.
+- The Mac mini processes accepted jobs independently. **Venus** targets the music library; **iCloud Drive** saves copies outside that library. A save on the server is not a confirmation of sync to another device. Music import status is separate from file delivery. Account changes for both routes take place on the server.
+- Queue requests are restricted to named routes. The remote panel never attempts local pairing, wake, account management or automatic fallback. After a timeout reconnect and check the queue before resubmitting. If your access gateway requires a login, use **Sign in**, then **Reconnect**. The queue key is not passed to the sign-in page or forwarded through redirects.
+- Both direct and gateway connections require an authorized device. Use a trusted HTTPS certificate, restrict direct access to the intended LAN, and require validated identity at the tunnel before publishing the remote API. Do not expose the local helper or installer.
+- The remainder of the local setup instructions applies to non-migrated installations. Manual TXT files are handled by that local queue only.
 
 ## On-demand macOS activation
 
@@ -98,8 +106,8 @@ Current versions on `main`:
 
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
-| Loader (`beatport-local-loader.user.js`) | **1.6.8** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.1.14** | Downloaded, validated, and cached by the loader. |
+| Loader (`beatport-local-loader.user.js`) | **1.7.0** | Installed and updated by Tampermonkey. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.2.0** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -107,7 +115,7 @@ Disable or remove older copies of **Beatport Local FLAC Download (Hazel)** after
 
 ## Updates
 
-Update **Beatport Local Download Loader** to **1.6.8** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or settings reset. This preserves pairing, routing and wake preferences. The loader distinguishes the active version from a newer cached version. An empty second tab adopts a successful first download without a duplicate request. Running tabs are never hot-swapped.
+Update **Beatport Local Download Loader** to **1.7.0** in Tampermonkey, then reload all open Beatport tabs. Use **Update** on the existing script, not a fresh install or settings reset. This preserves pairing, routing and wake preferences. The loader distinguishes the active version from a newer cached version. An empty second tab adopts a successful first download without a duplicate request. Running tabs are never hot-swapped.
 
 **Pairing:** A public update never sets or clears the pairing code. A private installer can fill a missing or malformed code. The first numbered private installer preserves a valid existing code and records its build number (the fourth version component). Only a newer private build can automatically replace a valid code. Reloading, reopening a tab or receiving an older build won't undo **Save pairing**. The marker stores just the build number, not another copy of the code.
 
@@ -120,7 +128,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.8** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, choose **Downloads → Loader settings → Check shared core now** (under **More** when connected), or use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.1.14**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, choose **Downloads → Loader settings → Check shared core now** (under **More** when connected), or use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.2.0**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 
@@ -132,7 +140,7 @@ Remove the temporary standalone **Beatport Safari Playback Fix** if previously i
 
 ## Privacy
 
-The repository contains no Beatport username, password, pairing tokens, personal filesystem paths, private network addresses, or BeatportDL configuration. The public code knows only a fixed loopback helper address. Credentials, destinations, network connection rules, queue history, and download processing remain local. Do not publish a locally paired loader.
+This repository does not distribute a server address, user pairing keys, account settings or personal file paths. The default queue address is loopback. A remote client sends the selected media URLs, destination and queue operations to the privately configured service and reads status from it. GitHub version checks do not include that connection profile. Never publish a paired loader, configuration, queue database or personal logs.
 
 ## Development checks
 

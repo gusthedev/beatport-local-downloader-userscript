@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.1.14
+// @version      2.2.0
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, and charts.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,11 +14,26 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.1.14';
+    const CORE_VERSION = '2.2.0';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
     if (globalThis[INSTANCE_KEY]) return;
+
+    // An invalid private profile must never downgrade to localhost. Snapshot
+    // both values from the loader; no endpoint or key comes from the page.
+    const remoteMode = loaderConfig.remoteQueue !== undefined;
+    const remoteQueue = (() => {
+        const {baseURL, token} = loaderConfig.remoteQueue || {};
+        if (typeof baseURL !== 'string' || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return null;
+        try {
+            const url = new URL(baseURL);
+            if (url.protocol !== 'https:' || url.port || baseURL !== url.origin + '/v1' ||
+                !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(url.hostname)) return null;
+            return {baseURL, token};
+        } catch { return null; }
+    })();
+    const localDestination = remoteMode ? 'iCloud Drive' : 'Local only';
 
     // Snapshot the executing loader, not the core header or a published release.
     function observedLoader() {
@@ -140,10 +155,12 @@
     const OWNED_ATTRIBUTE = 'data-tm-beatportdl-owned';
     const SUBMISSION_PREFIX = 'beatport.submitted.v1.';
     const DOWNLOAD_PREFIX = 'beatport.downloaded.v1.';
-    const DOWNLOAD_REVISION_KEY = 'beatport.downloadRevision.v1';
+    // Prior local downloads still count for duplicate warnings, but they
+    // aren't evidence that a file was written to iCloud Drive on the mini.
+    const DOWNLOAD_REVISION_KEY = remoteMode ? 'beatport.mini.downloadRevision.v1' : 'beatport.downloadRevision.v1';
     const downloadedMemory = new Map();
     const iconsByKey = new Map();
-    const DEST_PREFIX = 'beatport.destinations.v1.';
+    const DEST_PREFIX = remoteMode ? 'beatport.mini.destinations.v1.' : 'beatport.destinations.v1.';
     let jobStates = new Map();
 
     function destinationFlags(key) {
@@ -156,7 +173,7 @@
     }
 
     function routeName(mode) {
-        return mode === 'local' ? 'Local only' : 'Venus';
+        return mode === 'local' ? localDestination : 'Venus';
     }
 
     function observedStatus(job) {
@@ -165,7 +182,7 @@
 
     function jobLabel(job) {
         const action = job.status !== 'failed' ? observedStatus(job)
-            : job.state === 'waiting_venus' ? 'Retry transfer' : 'Retry download';
+            : job.import_only ? 'Retry Music import' : job.state === 'waiting_venus' ? 'Retry transfer' : 'Retry download';
         return action + ' · ' + routeName(job.mode);
     }
 
@@ -185,7 +202,7 @@
                 // latest update and a stable ID, never the order of the rows.
                 if (old && jobRank[old.status] > jobRank[status]) continue;
                 if (old?.status === status && (old.updated > updated || (old.updated === updated && old.id >= id))) continue;
-                entry[mode] = {id, mode, status, state:job.state, updated, failure_version:job.failure_version};
+                entry[mode] = {id, mode, status, state:job.state, updated, failure_version:job.failure_version, import_only:job.import_only};
                 next.set(job.media_key, entry);
             }
         }
@@ -195,7 +212,7 @@
         for (const key of new Set([...previous.keys(), ...next.keys()])) {
             const before = previous.get(key), after = next.get(key);
             if (['local','library'].some(mode => before?.[mode]?.status !== after?.[mode]?.status ||
-                before?.[mode]?.state !== after?.[mode]?.state)) refreshKey(key);
+                before?.[mode]?.state !== after?.[mode]?.state || before?.[mode]?.import_only !== after?.[mode]?.import_only)) refreshKey(key);
         }
     }
     let downloadSync = null;
@@ -309,7 +326,7 @@
         let syncedRevision = '';
         // Reuse normal queue observations; never wake/poll the helper just for
         // checkmarks. Per-ID monotonic writes avoid cross-tab lost updates.
-        downloadSync = helperRequest('/downloads', undefined, () => false).then(result => {
+        downloadSync = helperRequest('/downloads', undefined, () => remoteMode).then(result => {
             if (!/^[a-f0-9]{64}$/.test(result.revision || '') || !Array.isArray(result.downloads)) return;
             for (const entry of result.downloads) {
                 if (!Array.isArray(entry) || entry.length !== 2) continue;
@@ -364,17 +381,17 @@
         const job = displayedJob(entry), state = job?.status;
         const mark = { queued:'◷', downloading:'↓', processing:'⋯', waiting_venus:'⇢', failed:'!' }[state];
         icon.dataset.job = state || '';
-        icon.dataset.saved = ['', 'Local only', 'Venus', 'Local and Venus'][flags];
+        icon.dataset.saved = ['', localDestination, 'Venus', remoteMode ? 'iCloud Drive and Venus' : 'Local and Venus'][flags];
         if (!feedbackTimers.has(icon) && !icon._sending) {
             icon.disabled = false;
-            const symbol = mark || (downloaded ? (flags === 1 ? '✓ᴸ' : '✓') : when ? '↻' : '⇩');
+            const symbol = mark || (downloaded ? (flags === 1 ? remoteMode ? '✓☁' : '✓ᴸ' : '✓') : when ? '↻' : '⇩');
             if (icon.textContent !== symbol) icon.textContent = symbol;
         }
         // Link and page-title controls both follow the text they describe.
         // Keep that context here so submission refreshes cannot overwrite it.
         const name = text || mediaText(icon.previousElementSibling) || media.id;
         const description = media.type === 'release' ? 'full release' : media.type;
-        const download = `${description} ${name} for local FLAC download`;
+        const download = `${description} ${name} for ${remoteMode ? 'Mac mini' : 'local FLAC'} download`;
         const action = downloaded ? `Downloaded ${new Date(downloaded).toLocaleString()}; queue ${download} again`
             : when ? `Submitted ${new Date(when).toLocaleString()} (download not confirmed); queue ${download} again`
             : `Queue ${download}`;
@@ -510,7 +527,7 @@
             return;
         }
         if (issue?.mode === mode) {
-            showStatus(jobLabel(issue) + (queueLastSnapshot ? '' : ' · Use Start / reconnect to refresh.'));
+            showStatus(jobLabel(issue) + (queueLastSnapshot ? '' : remoteMode ? ' · Use Reconnect to refresh.' : ' · Use Start / reconnect to refresh.'));
             return;
         }
         const downloaded = downloadTime(media);
@@ -955,7 +972,7 @@
             .${ICON_CLASS}[data-job="waiting_venus"] { color:#271900!important;background:#ffc65a;opacity:1; }
             .${ICON_CLASS}[data-job="failed"] { background:#ff8179;opacity:1; }
             .${ICON_CLASS}[data-job="queued"],.${ICON_CLASS}[data-job="processing"],.${ICON_CLASS}[data-job="downloading"] { background:#c4e3ff;opacity:1; }
-            .${ICON_CLASS}[data-saved="Local only"] { font-size:10px; }
+            .${ICON_CLASS}[data-saved="${localDestination}"] { font-size:10px; }
             main .${ICON_CLASS}:not(.${TITLE_ICON_CLASS}) { height:22px!important;min-height:22px!important;max-height:22px!important;
                 width:22px!important;min-width:22px!important;max-width:22px!important;flex-basis:22px!important;
                 border:3px solid transparent!important;background-clip:padding-box;margin-left:2px!important; }
@@ -1007,6 +1024,7 @@
     let queueSleepAt = 0, queueSleepTimer = 0;
 
     function updateHelperCountdown() {
+        if (remoteMode) return;
         window.clearTimeout(queueSleepTimer);
         if (!queuePanel) return;
         const label = field('sleep');
@@ -1106,7 +1124,9 @@
     }
 
     let pairingEpoch = 0, requestOrder = 0, lastPairingOrder = 0, lastPairingState = '';
-    function currentPairing(token = loaderConfig.getHelperToken() || '') {
+    function currentPairing(token) {
+        if (remoteMode) return () => true; // The private profile is fixed for this tab.
+        token ??= loaderConfig.getHelperToken() || '';
         const epoch = pairingEpoch;
         return () => epoch === pairingEpoch && token === (loaderConfig.getHelperToken() || '');
     }
@@ -1116,6 +1136,20 @@
         lastPairingOrder = order;
         lastPairingState = state;
         if (state !== 'connected') field('online').textContent = '';
+        if (remoteMode) {
+            const labels = {
+                checking:'Checking Mac mini…', connected:'Mac mini connected',
+                login:'Sign in with Google, then reconnect to the Mac mini.',
+                offline:'Mac mini unavailable. Reconnect to check the queue.',
+                denied:'Mac mini access denied. Check your private installation.',
+                invalid:'Invalid Mac mini profile. Update the private loader.'
+            };
+            field('pairing-status').textContent = labels[state];
+            field('pairing-status').hidden = state === 'connected';
+            field('login').hidden = state !== 'login';
+            field('reconnect').hidden = ['connected','checking','invalid'].includes(state);
+            return;
+        }
         const labels = { connected:'Connected to local helper', saved:'Pairing saved · helper asleep or unavailable',
             missing:'This browser needs one-time setup', rejected:'Pairing needs repair · pair this browser again' };
         field('pairing-status').textContent = labels[state];
@@ -1155,7 +1189,64 @@
         }
     }
 
+    const miniReads = new Set(['/jobs','/summary','/health','/downloads']);
+    const miniWrites = new Set(['/jobs','/browse','/pause','/resume','/cancel','/first','/send-to-venus',
+        '/retry','/retry-failed','/history/clear-failed','/history/clear-completed']);
+    function miniRequest(path, data, isCurrent, issuesRevision, order) {
+        const post = data !== undefined;
+        if (!remoteQueue || !(post ? miniWrites : miniReads).has(path)) {
+            return Promise.reject(new Error('Check your Mac mini installation.'));
+        }
+        const url = remoteQueue.baseURL + path;
+        return new Promise((resolve, reject) => {
+            // Tampermonkey uses fetch for manual redirects. Keep an independent
+            // deadline and never follow a login redirect with a queue credential.
+            let request, done = false;
+            const finish = (state, error, result) => {
+                if (done) return;
+                done = true;
+                window.clearTimeout(timer);
+                // Ancillary reads can encounter an expired Access session,
+                // but must not re-establish a disconnected queue by themselves.
+                const ancillary = path === '/browse' || path === '/downloads';
+                if (state && isCurrent() && (!ancillary || state === 'login' || state === 'denied')) pairingStatus(state, order);
+                if (error) reject(new Error(error));
+                else resolve(result);
+            };
+            const offline = () => finish('offline', 'Mac mini did not respond. Reconnect to check the queue before retrying.');
+            const login = () => finish('login', 'Sign in from Downloads, then reconnect.');
+            const timer = window.setTimeout(() => {
+                offline();
+                try { request?.abort(); } catch {}
+            }, 15000);
+            try {
+                request = GM_xmlhttpRequest({
+                    url, method:post ? 'POST' : 'GET', redirect:'manual', nocache:true,
+                    headers:{Authorization:'Bearer ' + remoteQueue.token, Accept:'application/json',
+                        ...(post ? {'Content-Type':'application/json'} : {}),
+                        ...(path === '/summary' && issuesRevision ? {'X-Beatport-Issues':issuesRevision} : {})},
+                    ...(post ? {data:JSON.stringify(data)} : {}),
+                    onerror:offline, onabort:offline, ontimeout:offline,
+                    onload({status, finalUrl, responseText}) {
+                        if (status === 401 || status === 0 || (status >= 300 && status < 400) ||
+                            (finalUrl && finalUrl !== url) || /^\s*</.test(responseText)) return login();
+                        if (status === 403) return finish('denied', 'Mac mini access denied.');
+                        if (status >= 500 || !Number.isInteger(status) || status < 200) return offline();
+                        if (status >= 400) return finish(null, 'Mac mini refused the request. Check the queue before retrying.');
+                        let value;
+                        try { value = JSON.parse(responseText); } catch { return offline(); }
+                        if (!value || typeof value !== 'object' || Array.isArray(value) ||
+                            ((path === '/summary' || path === '/browse' || (!post && path === '/jobs')) && !Array.isArray(value.jobs)) ||
+                            (post && path === '/jobs' && !(Number.isSafeInteger(value.added) && value.added >= 0))) return offline();
+                        finish('connected', null, value);
+                    },
+                });
+            } catch { offline(); }
+        });
+    }
+
     function helperRequest(path, data, isCurrent = () => true, issuesRevision = '', order = ++requestOrder) {
+        if (remoteMode) return miniRequest(path, data, isCurrent, issuesRevision, order);
         const token = loaderConfig.getHelperToken() || '';
         const samePairing = currentPairing(token);
         const updatePairing = state => { if (isCurrent() && samePairing()) pairingStatus(state, order); };
@@ -1235,6 +1326,7 @@
     }
 
     async function queueAPI(path, data) {
+        if (remoteMode) return helperRequest(path, data);
         // Never silently fall back to a TXT job: a response may have been lost
         // after acceptance. Database dedup makes an explicit retry safe.
         const samePairing = currentPairing();
@@ -1364,7 +1456,7 @@
         for (const button of field('once').querySelectorAll('[data-target]')) {
             const mode = button.dataset.target, job = pendingIcon.jobs?.[mode];
             const label = destinationChanged(pendingIcon, mode) ? 'Job changed · reopen menu'
-                : job ? jobLabel(job) : mode === 'local' ? 'Download locally' : 'Download to Venus';
+                : job ? jobLabel(job) : mode === 'local' && !remoteMode ? 'Download locally' : 'Download to ' + routeName(mode);
             if (button.textContent !== label) button.textContent = label;
         }
     }
@@ -1383,7 +1475,7 @@
     }
 
     function setView(next) {
-        if (!modernQueue() && !field('nav').hidden) { queueMessage('Start the helper to browse your queue.'); return; }
+        if (!modernQueue() && !field('nav').hidden) { queueMessage(remoteMode ? 'Reconnect to browse the Mac mini queue.' : 'Start the helper to browse your queue.'); return; }
         navigationEpoch++;
         view = next; browseEpoch++; browseKey = ''; browsePage = 0;
         field('scroll').scrollTop = 0;
@@ -1402,11 +1494,12 @@
         const title = document.createElement('strong'); title.textContent = job.title;
         const mode = document.createElement('small');
         mode.hidden = job.state === 'completed';
-        mode.textContent = job.mode === 'local' || job.local_exception ? 'Local only' : 'Venus library';
+        const local = job.mode === 'local' || job.local_exception;
+        mode.textContent = local ? localDestination : 'Venus library';
         const state = document.createElement('div');
-        const delivery = job.mode === 'local' || job.local_exception ? 'locally' : 'to Venus';
+        const delivery = local ? remoteMode ? 'to iCloud Drive' : 'locally' : 'to Venus';
         const count = job.local_complete > 0
-            ? (job.complete - job.local_complete) + ' to Venus · ' + job.local_complete + ' local'
+            ? (job.complete - job.local_complete) + ' to Venus · ' + job.local_complete + (remoteMode ? ' to iCloud Drive' : ' local')
             : job.complete + '/' + job.files + (job.files === 1 ? ' file' : ' files') + ' delivered ' + delivery;
         state.textContent = job.state === 'completed' && job.files > 0 && job.label !== 'Duplicate'
             ? (modernQueue() && job.files === 1 ? job.label : count) : job.label;
@@ -1415,7 +1508,12 @@
         detail.hidden = !detail.textContent;
         if (modernQueue() && !mode.hidden && job.state !== 'cancelled') {
             mode.hidden = true;
-            state.textContent += ' · ' + (job.mode === 'local' || job.local_exception ? 'Local only' : 'Venus');
+            state.textContent += ' · ' + (local ? localDestination : 'Venus');
+        }
+        if (remoteMode) {
+            const music = {pending:'Music import pending', imported:'Imported into Music', hazel:'Hazel', failed:'Music import needs attention'};
+            const status = Object.hasOwn(music, job.music_status) && music[job.music_status];
+            if (status && !state.textContent.includes(status)) state.textContent += ' · ' + status;
         }
         row.append(title, mode, state, detail);
         if (job.files > 1 && job.state === 'processing') {
@@ -1447,14 +1545,16 @@
             return button;
         }
         if (job.state === 'failed' || job.state === 'waiting_venus' && job.error) {
-            action(job.state === 'waiting_venus' ? 'Retry transfer' : 'Retry this job', '/retry');
+            action(job.import_only ? 'Retry Music import' : job.state === 'waiting_venus' ? 'Retry transfer' : 'Retry this job', '/retry');
         }
         if (modernQueue() && job.state === 'queued') {
             action('Move to front','/first');
             if (job.can_cancel) action('Cancel','/cancel','Remove this pending job? No files will be deleted.');
         }
         if (job.can_send) {
-            const send = action('Send to Venus','/send-to-venus','Send the verified M4A to Venus and keep your local copy?');
+            const send = action('Send to Venus','/send-to-venus',remoteMode
+                ? 'Send the verified M4A to Venus and keep your iCloud Drive copy?'
+                : 'Send the verified M4A to Venus and keep your local copy?');
             row._updateSend = () => { send.hidden = !!(destinationFlags(job.media_key) & 2); };
             row._mediaKey = job.media_key;
             row._updateSend();
@@ -1540,7 +1640,7 @@
         const pending = pendingBrowse = {epoch, request, trailing:false};
         const list = field(view === 'queue' ? 'jobs' : 'history-jobs');
         try {
-            const result = await helperRequest('/browse',data,()=>false);
+            const result = await helperRequest('/browse',data,()=>remoteMode && epoch === browseEpoch);
             if (epoch !== browseEpoch) return;
             if (!result.jobs.length && browsePage) { browsePage--; return browse(queueLastSnapshot); }
             renderRows(list,result.jobs,'No matching downloads.');
@@ -1594,7 +1694,7 @@
         field('queue-body').hidden = view !== 'queue';
         field('issues-body').hidden = view !== 'issues';
         const ready = snapshot.waiting_count ?? current.filter(job => job.state === 'waiting_venus' && !job.error).length;
-        field('transfer').hidden = view !== 'queue' || !ready || !snapshot.venus || snapshot.active || snapshot.paused;
+        if (!remoteMode) field('transfer').hidden = view !== 'queue' || !ready || !snapshot.venus || snapshot.active || snapshot.paused;
         if (view === 'history' || (view === 'queue' && total > 60)) {
             field('waiting').hidden = true;
             browse(snapshot);
@@ -1607,7 +1707,8 @@
         const main = current.filter(job => job.state !== 'waiting_venus' || job.label === 'Transferring to Venus');
         renderRows(field('jobs'), main, waiting.length ? '' : 'No current downloads.');
         field('waiting').hidden = !waiting.length;
-        field('waiting-title').textContent = waiting.length + (snapshot.venus ? ' ready to transfer' : ' waiting for Venus') + ' · saved on this Mac';
+        field('waiting-title').textContent = waiting.length + (snapshot.venus ? ' ready to transfer' : ' waiting for Venus')
+            + (remoteMode ? ' · saved on Mac mini' : ' · saved on this Mac');
         if (field('waiting').open) renderRows(field('waiting-list'),waiting,'');
         field('waiting-note').textContent = snapshot.venus ? '' : (snapshot.note || '').replace(/^\d+ prepared job\(s\) saved locally\.\s*/,'');
     }
@@ -1631,23 +1732,28 @@
         setQueueSnapshot({ ...snapshot, current, history });
         syncDownloadedRecords(snapshot.download_revision);
         updateJobIcons(snapshot);
-        field('account-save').disabled = !!(accountSaving || snapshot.active);
-        field('account-busy').hidden = !snapshot.active;
-        queueSleepAt = typeof snapshot.idle_remaining === 'number' ? performance.now() + snapshot.idle_remaining * 1000 : 0;
-        updateHelperCountdown();
-        const connect = field('connect');
-        connect.textContent = snapshot.venus ? 'Venus Connected' : modernQueue() ? 'Connect Venus' : 'Venus Disconnected';
-        connect.disabled = !!snapshot.venus;
-        field('venus').hidden = connect.hidden = !!snapshot.venus || (loaderConfig.localOnly && !snapshot.waiting_count);
-        connect.title = snapshot.venus ? 'Venus is already connected.' : 'Click to connect to Venus.';
+        if (remoteMode) {
+            field('online').textContent = ['Mac mini connected', snapshot.venus ? 'Venus connected' : 'Venus unavailable',
+                snapshot.icloud === false ? 'iCloud Drive unavailable' : ''].filter(Boolean).join(' · ');
+        } else {
+            field('account-save').disabled = !!(accountSaving || snapshot.active);
+            field('account-busy').hidden = !snapshot.active;
+            queueSleepAt = typeof snapshot.idle_remaining === 'number' ? performance.now() + snapshot.idle_remaining * 1000 : 0;
+            updateHelperCountdown();
+            const connect = field('connect');
+            connect.textContent = snapshot.venus ? 'Venus Connected' : modernQueue() ? 'Connect Venus' : 'Venus Disconnected';
+            connect.disabled = !!snapshot.venus;
+            field('venus').hidden = connect.hidden = !!snapshot.venus || (loaderConfig.localOnly && !snapshot.waiting_count);
+            connect.title = snapshot.venus ? 'Venus is already connected.' : 'Click to connect to Venus.';
+            field('online').textContent = snapshot.venus ? 'Venus connected' : 'Helper online';
+        }
         field('pause').textContent = snapshot.paused ? 'Resume queue' : modernQueue() ? 'Pause after job' : 'Pause after current job';
         field('pause').hidden = !snapshot.paused && !snapshot.active && !snapshot.current_count;
         const note = snapshot.venus && snapshot.note === 'Venus connected' ? '' : snapshot.note;
         field('message').textContent = snapshot.paused ? 'Queue saved and paused.'
-            : modernQueue() ? (!snapshot.venus && !snapshot.waiting_count && !loaderConfig.localOnly ? note : '')
+            : remoteMode ? '' : modernQueue() ? (!snapshot.venus && !snapshot.waiting_count && !loaderConfig.localOnly ? note : '')
             : note || (snapshot.active ? 'Working · safe to close this page.' : 'No active work · helper will exit automatically.');
         field('message').style.color = '';
-        field('online').textContent = snapshot.venus ? 'Venus connected' : 'Helper online';
         drawLists();
         updateQueueAttention();
     }
@@ -1709,11 +1815,16 @@
             field('loader-settings').hidden = false; // Release checks also work while the helper sleeps.
             browseEpoch++; browseKey = '';
             field('online').textContent = '';
-            field('pause').hidden = field('connect').hidden = field('transfer').hidden = field('venus').hidden = true;
-            field('sleep').hidden = true;
-            queueSleepAt = 0;
-            window.clearTimeout(queueSleepTimer);
-            field('sleep').textContent = 'Helper asleep or unavailable.';
+            field('pause').hidden = true;
+            if (!remoteMode) {
+                field('connect').hidden = field('transfer').hidden = field('venus').hidden = true;
+                field('sleep').hidden = true;
+                queueSleepAt = 0;
+                window.clearTimeout(queueSleepTimer);
+                field('sleep').textContent = 'Helper asleep or unavailable.';
+            } else {
+                queueRetryPending = false;
+            }
             queueMessage(error.message);
         } finally {
             queuePolling = false;
@@ -1731,7 +1842,7 @@
                 queuePollTimer = window.setTimeout(pollQueue, QUEUE_RETRY_DELAYS[queueRetryAttempt - 1]);
             }
             else if (!document.hidden && !queuePageHidden && queueHasActiveWork()) queuePollTimer = window.setTimeout(pollQueue, 1500);
-            else if (queueLastSnapshot?.idle_remaining > 0 && !field('panel').hidden && !document.hidden && !queuePageHidden) {
+            else if (!remoteMode && queueLastSnapshot?.idle_remaining > 0 && !field('panel').hidden && !document.hidden && !queuePageHidden) {
                 // Read the real deadline periodically: another tab may have
                 // extended it. GET never keeps the helper awake.
                 queuePollTimer = window.setTimeout(pollQueue, Math.min(10000, queueLastSnapshot.idle_remaining * 1000 + 250));
@@ -1790,7 +1901,7 @@
     }
 
     function clearAccountFields() {
-        if (!queuePanel) return;
+        if (remoteMode || !queuePanel) return;
         field('account-username').value = '';
         field('account-password').value = '';
     }
@@ -1900,7 +2011,7 @@
             article { border-top:1px solid #36493d;padding:11px 0;overflow-wrap:anywhere; } article strong { font-weight:600;display:block;font-size:14px;line-height:1.35; }
             [data-message] { margin:8px 0; } details { margin-top:10px; } summary { cursor:pointer; }
             [data-toggle]::after { content:'  ·  ' attr(data-destination);white-space:pre;color:#8af0be; }
-            [data-toggle][data-destination="Local only"]::after { color:#ffdf9a; }
+            [data-toggle][data-destination="${localDestination}"]::after { color:#ffdf9a; }
             [data-toggle].needs-attention::after { color:inherit; }
             [data-once] { position:fixed;pointer-events:auto;display:grid;gap:5px;padding:9px;background:#151d1a;
               border:1px solid #41514a;box-shadow:0 8px 22px #0007;border-radius:12px;font:13px system-ui; }
@@ -1951,8 +2062,8 @@
           <button type="button" data-toggle aria-expanded="false">Downloads</button>
           <section data-panel hidden aria-label="Beatport download queue">
             <div data-top>
-              <header><strong>Downloads</strong><button data-side aria-label="Move panel to other side">⇄</button><button data-close aria-label="Collapse downloads">−</button></header>
-              <div class="route">New downloads<div class="routes" role="group" aria-label="New download destination"><button data-route="library">Venus</button><button data-route="local">Local only</button></div></div>
+              <header><strong>${remoteMode ? 'Mac mini downloads' : 'Downloads'}</strong><button data-side aria-label="Move panel to other side">⇄</button><button data-close aria-label="Collapse downloads">−</button></header>
+              <div class="route">New downloads<div class="routes" role="group" aria-label="New download destination"><button data-route="library">Venus</button><button data-route="local">${localDestination}</button></div></div>
               <div data-nav hidden role="group" aria-label="Queue views">
                 <button data-view="queue" aria-pressed="true">Queue <span data-queue-count></span></button>
                 <button data-view="issues" aria-pressed="false">Issues <span data-issue-count></span></button>
@@ -1962,19 +2073,20 @@
             </div>
             <div data-scroll>
             <small data-pairing-status></small>
-            <button type="button" data-auto-pair>Pair this browser</button>
-            <div data-message role="status" aria-live="polite">Start the helper to see your saved queue.</div>
-            <button data-wake>Start / reconnect</button><button data-retry-failed hidden>Retry failed jobs</button>
+            ${remoteMode ? '<button data-login hidden>Sign in</button><button data-reconnect hidden>Reconnect</button>'
+                : '<button type="button" data-auto-pair>Pair this browser</button>'}
+            <div data-message role="status" aria-live="polite">${remoteMode ? '' : 'Start the helper to see your saved queue.'}</div>
+            ${remoteMode ? '' : '<button data-wake>Start / reconnect</button>'}<button data-retry-failed hidden>Retry failed jobs</button>
             <div data-queue-body><div data-jobs></div>
               <details data-waiting hidden><summary data-waiting-title></summary><small data-waiting-note></small><div data-waiting-list></div></details>
-              <button data-transfer hidden>Transfer prepared files</button>
+              ${remoteMode ? '' : '<button data-transfer hidden>Transfer prepared files</button>'}
             </div>
             <div data-issues-body hidden><div data-issues></div></div>
             <details data-history><summary data-history-title>History</summary>
               <div class="actions"><button type="button" data-clear-completed hidden>Clear completed</button><button type="button" data-clear-failed hidden>Clear failed</button></div>
               <div data-filters hidden>
                 <input type="search" data-search maxlength="120" placeholder="Search artist, track or release" aria-label="Search history">
-                <select data-filter aria-label="Filter destination"><option value="">All destinations</option><option value="library">Venus</option><option value="local">Local only</option></select>
+                <select data-filter aria-label="Filter destination"><option value="">All destinations</option><option value="library">Venus</option><option value="local">${localDestination}</option></select>
                 <div class="dates"><label>From<input type="date" data-from></label><label>Through<input type="date" data-until></label></div>
                 <label><input type="checkbox" data-archive> Include cleared entries</label>
               </div>
@@ -1988,6 +2100,7 @@
             </details>
             <div data-settings>
             <details><summary>Add a list of links</summary><label>One Beatport URL per line<textarea data-links rows="4"></textarea></label><button type="button" data-add>Queue list</button><small data-batch-result role="status"></small></details>
+            ${remoteMode ? '<small>Account for both destinations: run Configure BeatportDL.command on the Mac mini.</small>' : `
             <details data-account><summary>Beatport account</summary>
               <small>Changes the local downloader only, for both download modes. Saved passwords are never displayed. Login is checked by your next download.</small>
               <small data-account-busy hidden>A job is running. Use Pause after current job, then save when it finishes.</small>
@@ -1998,22 +2111,34 @@
             </details>
             <details data-pair><summary>Advanced connection settings</summary><button type="button" data-repair-pair>Pair this browser again</button>
               <small>Automatic setup opens your private local installer. Manual code entry is only a fallback.</small>
-              <label>Private pairing code<input data-token type="password" autocomplete="off" spellcheck="false"></label><button type="button" data-save>Save pairing</button></details>
+              <label>Private pairing code<input data-token type="password" autocomplete="off" spellcheck="false"></label><button type="button" data-save>Save pairing</button></details>`}
             </div>
             </div>
-            <div class="foot"><div><small data-online></small><small data-sleep hidden></small><small data-venus hidden>Home Wi-Fi required</small></div>
-              <button data-connect disabled hidden>Venus · not checked</button><button data-pause hidden>Pause after current job</button></div>
+            <div class="foot"><div><small data-online></small>${remoteMode ? '' : '<small data-sleep hidden></small><small data-venus hidden>Home Wi-Fi required</small>'}</div>
+              ${remoteMode ? '' : '<button data-connect disabled hidden>Venus · not checked</button>'}<button data-pause hidden>Pause after current job</button></div>
           </section>`;
-        pairingStatus(loaderConfig.getHelperToken() ? 'saved' : 'missing');
         bindLoaderSettings();
-        field('account-save').addEventListener('click', saveBeatportAccount);
-        field('account').addEventListener('toggle', () => { if (!field('account').open) clearAccountFields(); });
-        // Only credential inputs submit on Enter. Keep native summary toggling
-        // and Save button keyboard activation (which dispatches a click).
-        for (const name of ['account-username', 'account-password']) {
-            field(name).addEventListener('keydown', event => {
-                if (event.key === 'Enter') { event.preventDefault(); saveBeatportAccount(); }
+        if (remoteMode) {
+            pairingStatus(remoteQueue ? 'checking' : 'invalid');
+            field('login').addEventListener('click', () => {
+                if (remoteQueue && lastPairingState === 'login') window.open(remoteQueue.baseURL + '/login', '_blank', 'noopener,noreferrer');
             });
+            field('reconnect').addEventListener('click', pollQueue);
+        } else {
+            pairingStatus(loaderConfig.getHelperToken() ? 'saved' : 'missing');
+            field('account-save').addEventListener('click', saveBeatportAccount);
+            field('account').addEventListener('toggle', () => { if (!field('account').open) clearAccountFields(); });
+            // Only credential inputs submit on Enter. Keep native summary toggling
+            // and Save button keyboard activation (which dispatches a click).
+            for (const name of ['account-username', 'account-password']) {
+                field(name).addEventListener('keydown', event => {
+                    if (event.key === 'Enter') { event.preventDefault(); saveBeatportAccount(); }
+                });
+            }
+            field('auto-pair').addEventListener('click', requestBrowserPairing);
+            field('repair-pair').addEventListener('click', requestBrowserPairing);
+            field('transfer').addEventListener('click', () => panelAction('/connect'));
+            field('connect').addEventListener('click', () => panelAction('/connect'));
         }
         field('history').addEventListener('toggle', () => updateQueueAttention());
         try {
@@ -2032,8 +2157,6 @@
             const issues_revision = queueLastSnapshot?.issues_revision;
             if (count && window.confirm(`Retry ${count} failed job(s), including older failures in saved history? Each keeps its original destination and resumes from its saved stage. Finished files will not be downloaded again.`)) panelAction('/retry-failed', {issues_revision});
         });
-        field('auto-pair').addEventListener('click', requestBrowserPairing);
-        field('repair-pair').addEventListener('click', requestBrowserPairing);
         for (const kind of ['completed','failed']) field(`clear-${kind}`).addEventListener('click', () => {
             if (window.confirm(`Clear ${kind} entries from history? Downloaded files, saved jobs and the retry log will be kept. Unfinished transfers stay visible.`)) panelAction(`/history/clear-${kind}`);
         });
@@ -2048,7 +2171,7 @@
                 if (entry.local && entry.library) refreshKey(key);
             }
             if (queueLastSnapshot) {
-                field('venus').hidden = field('connect').hidden = !!queueLastSnapshot.venus || (local && !queueLastSnapshot.waiting_count);
+                if (!remoteMode) field('venus').hidden = field('connect').hidden = !!queueLastSnapshot.venus || (local && !queueLastSnapshot.waiting_count);
                 updateQueueAttention();
             }
         }
@@ -2074,7 +2197,6 @@
                 selection.icon.focus({preventScroll:true});
             });
         }
-        field('transfer').addEventListener('click', () => panelAction('/connect'));
         field('waiting').addEventListener('toggle', () => { if (queueLastSnapshot) drawLists(); });
         field('filters').addEventListener('input', () => {
             window.clearTimeout(searchTimer);
@@ -2101,11 +2223,11 @@
             movePanel(left);
             if (typeof GM_setValue === 'function') GM_setValue(sideKey, left ? 'left' : 'right');
         });
-        field('wake').addEventListener('click', () => {
+        if (!remoteMode) field('wake').addEventListener('click', () => {
             if (!loaderConfig.getHelperToken()) { pairingStatus('missing'); queueMessage('Click Pair this browser for automatic setup.', true); return; }
             wakeQueue().then(refreshQueueAfterAction).catch(error => queueMessage(error.message, true));
         });
-        field('save').addEventListener('click', () => {
+        if (!remoteMode) field('save').addEventListener('click', () => {
             const token = field('token').value.trim();
             if (!/^[a-f0-9]{64}$/.test(token)) return queueMessage('Enter the 64-character private pairing code.', true);
             loaderConfig.setHelperToken(token); pairingEpoch++; browseEpoch++; browseKey = '';
@@ -2114,7 +2236,6 @@
             queueMessage('Paired. Click Start / reconnect.');
         });
         field('pause').addEventListener('click', () => panelAction(queueLastSnapshot?.paused ? '/resume' : '/pause'));
-        field('connect').addEventListener('click', () => panelAction('/connect'));
         field('add').addEventListener('click', queueBatch);
         // Typing in our controls must not trigger Beatport's keyboard player shortcuts.
         queuePanel.addEventListener('keydown', event => { if (event.key === 'Escape') setQueueOpen(false); event.stopPropagation(); });
@@ -2138,7 +2259,7 @@
         document.documentElement.appendChild(queueHost);
         // Discover an already-awake helper without launching anything. This
         // avoids app prompts just because a new Beatport page was opened.
-        if (loaderConfig.getHelperToken()) {
+        if (remoteMode ? remoteQueue : loaderConfig.getHelperToken()) {
             const samePairing = currentPairing(), order = ++requestOrder;
             const isCurrent = () => !queuePollStarted && !queueRefreshPending && samePairing();
             helperRequest('/jobs', undefined, isCurrent, '', order).then(snapshot => {
@@ -2151,7 +2272,7 @@
 
     function start() {
         if (loaderConfig.helperEnabled !== true
-            || ['getHelperToken', 'setHelperToken', 'setLocalOnly', 'onModeChange']
+            || [...(remoteMode ? [] : ['getHelperToken', 'setHelperToken']), 'setLocalOnly', 'onModeChange']
                 .some(name => typeof loaderConfig[name] !== 'function')
             || typeof GM_xmlhttpRequest !== 'function') {
             throw new Error('Beatport core requires loader 1.6.3 or newer. Update the loader through your private installer, then reload Beatport.');

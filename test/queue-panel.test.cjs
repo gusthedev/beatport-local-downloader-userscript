@@ -50,7 +50,7 @@ function sharedStorage(initial = {}) {
     };
 }
 
-function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads = false, deferActions = false, script} = {}) {
+function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads = false, deferActions = false, script, remoteQueue, respond} = {}) {
     const w = page(t, '<main><h1>Track</h1><article><a href="/track/example/123">Example</a></article><button id="player">Play</button></main>',
         'https://www.beatport.com/track/example/123');
     const requests = [], downloads = [], revoked = [];
@@ -61,9 +61,14 @@ function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads 
     w.URL.createObjectURL = () => 'blob:fixture';
     w.URL.revokeObjectURL = value => revoked.push(value);
     w.HTMLAnchorElement.prototype.click = function() { downloads.push({href:this.href,download:this.download}); };
-    w.BEATPORTDL_CONFIG.getHelperToken = () => 'a'.repeat(64);
+    if (remoteQueue !== undefined) {
+        w.BEATPORTDL_CONFIG.remoteQueue = remoteQueue;
+        delete w.BEATPORTDL_CONFIG.getHelperToken;
+        delete w.BEATPORTDL_CONFIG.setHelperToken;
+    } else w.BEATPORTDL_CONFIG.getHelperToken = () => 'a'.repeat(64);
     w.GM_xmlhttpRequest = request => {
         requests.push(request);
+        if (respond) return respond(request);
         const queueRead = request.url.endsWith('/jobs') && request.method === 'GET';
         if (queueRead && deferJobs) return;
         if (request.url.endsWith('/downloads') && deferDownloads) return;
@@ -84,6 +89,172 @@ function setup(t, storage = sharedStorage(), {deferJobs = false, deferDownloads 
         async settle() { for (let i=0; i<12; i++) await Promise.resolve(); },
     };
 }
+
+const miniProfile = Object.freeze({baseURL:'https://queue.example.test/v1',token:'e'.repeat(64)});
+function mini(t, {profile=miniProfile, storage=sharedStorage(), initial={}, reply}={}) {
+    const data = {panel_version:2,jobs:[],issues:[],active:false,paused:false,venus:true,icloud:true,...initial};
+    const opened = [];
+    const h = setup(t,storage,{remoteQueue:profile,respond(r) {
+        const path = r.url.slice(miniProfile.baseURL.length);
+        if (reply?.(r,path)) return;
+        const value = r.method === 'GET' ? data : path === '/jobs' ? {added:1} : {accepted:true};
+        r.onload({status:200,finalUrl:r.url,responseText:JSON.stringify(value)});
+    }});
+    h.w.open = (...args) => opened.push(args);
+    t.after(() => {
+        for (const request of h.requests) {
+            assert.ok(request.url.startsWith(miniProfile.baseURL + '/'));
+            assert.equal(request.redirect,'manual');
+            assert.equal(request.headers.Authorization,'Bearer ' + miniProfile.token);
+            assert.doesNotMatch(request.url,/\/(?:account|connect|pair|wake|install|login)$/);
+            assert(!request.data?.includes(miniProfile.token));
+        }
+        assert.deepEqual(h.downloads,[]);
+        assert(!h.shadow.textContent.includes(miniProfile.token));
+    });
+    return {...h,data,opened,storage};
+}
+
+test('Mac mini profile uses iCloud Drive and Venus without local setup, access or wake paths',async t=>{
+    const h = mini(t,{initial:{idle_remaining:60}});
+    await h.settle(); h.open(); await h.settle();
+    assert.match(h.q('[data-online]').textContent,/Mac mini connected/);
+    assert.match(h.q('[data-settings]').textContent,/Configure BeatportDL\.command on the Mac mini/);
+    assert.equal(h.q('[data-account],[data-pair],[data-token],[data-auto-pair],[data-wake],[data-connect],[data-transfer],[data-sleep],[data-venus]'),null);
+    assert.equal(h.q('[data-filter] option[value=local]').textContent,'iCloud Drive');
+    assert.equal(h.q('[data-route=local]').textContent,'iCloud Drive');
+    h.q('[data-route=local]').click();
+    assert.equal(h.q('[data-toggle]').dataset.destination,'iCloud Drive');
+    const choice = onceMenu(h,'local');
+    assert.equal(choice.textContent,'Download to iCloud Drive');
+    choice.click(); await h.settle();
+    assert.equal(h.requests[0].url,miniProfile.baseURL+'/jobs');
+    assert.equal(h.requests[1].url,miniProfile.baseURL+'/summary');
+    assert.equal(h.requests[2].url,miniProfile.baseURL+'/jobs');
+    assert.equal(JSON.parse(h.requests[2].data).mode,'local');
+    assert.equal(h.requests[3].url,miniProfile.baseURL+'/summary');
+    assert.deepEqual(h.opened,[]);
+    assert(!h.storage.writes.some(write=>JSON.stringify(write).includes(miniProfile.token)));
+});
+
+test('Mac mini profile errors fail closed, including on a deliberate job submission', async t=>{
+    const bad = ['http://queue.example.test/v1','https://user:pass@queue.example.test/v1','https://queue.example.test/v1/',
+        'https://queue.example.test/v1?x','https://queue.example.test/v1#x','https://queue.example.test/../v1',
+        'https://127.0.0.1/v1','https://queue.example.test:1234/v1'];
+    for (const profile of [null,{}, {...miniProfile,token:'bad'}, ...bad.map(baseURL=>({...miniProfile,baseURL}))]) {
+        const h = mini(t,{profile});
+        h.open(); h.w.document.querySelector('article button').click(); await h.settle();
+        assert.match(h.q('[data-pairing-status]').textContent,/Invalid Mac mini profile/);
+        assert.deepEqual(h.requests,[]);
+    }
+});
+
+test('Mac mini Access challenges never open a page until explicit sign-in; reconnect reloads the queue', async t=>{
+    for (const response of [
+        {status:401},{status:302},{status:0},{status:200,responseText:'  <html>Login</html>'},
+        {status:200,finalUrl:'https://other.example.test/login',responseText:'{"jobs":[]}'},
+    ]) {
+        let blocked = true;
+        const h = mini(t,{reply(r) {
+            if (blocked) { r.onload(response); return true; }
+        }});
+        await h.settle(); h.open(); await h.settle();
+        assert.equal(h.q('[data-login]').hidden,false);
+        assert.equal(h.q('[data-reconnect]').hidden,false);
+        assert.equal(h.q('[data-loader-settings]').hidden,false);
+        assert.deepEqual(h.opened,[]);
+        h.q('[data-login]').click();
+        assert.deepEqual(h.opened,[[miniProfile.baseURL+'/login','_blank','noopener,noreferrer']]);
+        blocked = false;
+        h.q('[data-reconnect]').click(); await h.settle();
+        assert.match(h.q('[data-online]').textContent,/Mac mini connected/);
+        assert.equal(h.q('[data-login]').hidden,true);
+        h.q('[data-login]').click(); assert.equal(h.opened.length,1);
+        assert(h.requests.every(r=>r.method==='GET'));
+    }
+});
+
+test('Mac mini offline, denied and malformed replies do not echo secrets or mark ambiguous jobs submitted', async t=>{
+    for (const send of [
+        r=>r.onerror(),r=>r.ontimeout(),r=>r.onabort(),r=>{throw Error(miniProfile.token);},
+        r=>r.onload({status:403,responseText:JSON.stringify({error:miniProfile.token})}),
+        r=>r.onload({status:503,responseText:miniProfile.token}),
+        r=>r.onload({status:200,responseText:miniProfile.token}),
+        r=>r.onload({status:200,responseText:'{}'}),
+    ]) {
+        const h=mini(t,{reply(r){send(r);return true;}});
+        await h.settle(); h.open(); await h.settle();
+        assert.equal(h.q('[data-login]').hidden,true);
+        assert.equal(h.q('[data-reconnect]').hidden,false);
+        assert.equal(h.q('[data-loader-settings]').hidden,false);
+        h.w.document.querySelector('article button').click(); await h.settle();
+        assert.equal(h.storage.get('beatport.submitted.v1.track:123'),undefined);
+        assert.equal(h.requests.filter(r=>r.method==='POST').length,1);
+        assert.deepEqual(h.opened,[]);
+    }
+});
+
+test('Mac mini sign-in expiry during History offers sign-in without launching it',async t=>{
+    const h=mini(t,{initial:{history_count:1},reply(r,path){
+        if(path!=='/browse') return false;
+        r.onload({status:401}); return true;
+    }});
+    await h.settle(); h.open(); await h.settle();
+    h.q('[data-view=history]').click(); await h.settle();
+    assert.equal(h.q('[data-login]').hidden,false);
+    assert.deepEqual(h.opened,[]);
+});
+
+test('Mac mini Music import failures retry by original ID; history distinguishes delivery and import', async t=>{
+    const issue={...trackJob('library','failed','work'),label:'Music import needs attention',error:'Check Music',
+        failure_version:'103',music_status:'failed',import_only:true};
+    const history=[
+        {id:'1',mode:'local',files:1,state:'completed',label:'Saved to iCloud Drive',music_status:'not_applicable'},
+        {id:'2',mode:'library',files:1,state:'completed',label:'Delivered to Venus',music_status:'pending'},
+        {id:'3',mode:'library',files:1,state:'completed',label:'Imported into Music',music_status:'imported'},
+        {id:'4',mode:'library',files:2,state:'completed',complete:2,local_complete:1,music_status:'hazel'},
+    ];
+    const h=mini(t,{initial:{issues:[issue],retryable_count:1,history_count:4},reply(r,path){
+        if (path!=='/browse') return false;
+        r.onload({status:200,responseText:JSON.stringify({jobs:history,more:false})});
+        return true;
+    }});
+    await h.settle(); h.open(); await h.settle();
+    assert.match(h.w.document.querySelector('article button').title,/Retry Music import/);
+    h.q('[data-view=issues]').click();
+    const retry=h.q('[data-issues] article button');
+    assert.equal(retry.textContent,'Retry Music import');
+    retry.click(); await h.settle();
+    assert.deepEqual(h.requests.filter(r=>r.method==='POST').map(r=>[r.url,JSON.parse(r.data)]),
+        [[miniProfile.baseURL+'/retry',{id:'work',failure_version:'103'}]]);
+    h.q('[data-view=history]').click(); await h.settle();
+    assert.deepEqual(Array.from(h.shadow.querySelectorAll('[data-history-jobs] article div'),row=>row.textContent),
+        ['Saved to iCloud Drive','Delivered to Venus · Music import pending','Imported into Music','1 to Venus · 1 to iCloud Drive · Hazel']);
+});
+
+test('Mac mini preserves old duplicate warnings without treating local copies as iCloud saves',async t=>{
+    const stamp=Date.now(), revision='c'.repeat(64);
+    const storage=sharedStorage({'beatport.downloaded.v1.track:123':stamp,'beatport.destinations.v1.track:123':1,
+        'beatport.downloadRevision.v1':revision});
+    const h=mini(t,{storage,reply(r,path){
+        if(path!=='/downloads') return false;
+        r.onload({status:200,responseText:JSON.stringify({downloads:[['track:123',stamp]],destinations:{'track:123':1},revision})});
+        return true;
+    }});
+    await h.settle();
+    const icon=h.w.document.querySelector('article button');
+    assert.match(icon.title,/Downloaded/);
+    assert.equal(icon.dataset.saved,'');
+    let prompts=0;
+    h.w.confirm=()=>{prompts++;return false;};
+    icon.click(); assert.equal(prompts,1);
+    h.data.download_revision=revision;
+    h.open(); await h.settle();
+    assert.equal(icon.dataset.saved,'iCloud Drive');
+    h.q('[data-route=local]').click();
+    icon.click(); assert.equal(prompts,2);
+    assert(h.requests.every(r=>r.method==='GET'));
+});
 
 function enhanced(t,initial={},respond=()=>null,storage=sharedStorage()) {
     const h=setup(t,storage);
