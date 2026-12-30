@@ -232,6 +232,169 @@ test('Mac mini Music import failures retry by original ID; history distinguishes
         ['Saved to iCloud Drive','Delivered to Venus · Music import pending','Imported into Music','1 to Venus · 1 to iCloud Drive · Hazel']);
 });
 
+const undoJob = {id:'delivery',mode:'library',title:'Test EP',state:'completed',label:'Delivered to Venus',
+    music_status:'imported',undo_count:1,media_key:'track:123',files:1};
+const undoFile = {id:'copy-a',mode:'library',title:'Artist – Track A',music:true,token:'one-use-proof'};
+const replyJSON = (r, value) => r.onload({status:200,responseText:JSON.stringify(value)});
+
+async function undoHistory(t, {jobs=[undoJob], files=[undoFile], reply, ...options}={}) {
+    const h = mini(t, {initial:{history_count:jobs.length},...options,reply(r,path) {
+        if (reply?.(r,path)) return true;
+        if (path === '/browse') replyJSON(r,{jobs,more:false});
+        else if (path === '/undo/preview') replyJSON(r,{files});
+        else return false;
+        return true;
+    }});
+    await h.settle(); h.open(); await h.settle();
+    h.q('[data-view=history]').click(); await h.settle();
+    t.after(() => {
+        assert(!h.shadow.innerHTML.includes(undoFile.token));
+        assert(!JSON.stringify(h.storage.writes).includes(undoFile.token));
+        assert(h.requests.every(r => !r.url.includes(undoFile.token)));
+    });
+    return h;
+}
+
+test('undo is a quiet History-only control for server-verified Venus jobs, never iCloud or local helpers',async t=>{
+    const jobs = [undoJob,...[{undo_count:undefined},{mode:'local'},{local_exception:true},{state:'failed'},
+        {label:'Duplicate'},{undo_count:0},{undo_count:'1'},{state:'queued'}].map((variant,i)=>({...undoJob,...variant,id:'j'+i}))];
+    const h = await undoHistory(t,{jobs,initial:{jobs:[{...undoJob,state:'queued'}],issues:[undoJob]}});
+    assert.equal(h.shadow.querySelectorAll('[data-undo]').length,1);
+    const trigger = h.q('[data-history-jobs] [data-undo]');
+    assert.match(trigger.getAttribute('aria-label'), /Venus and Apple Music: Test EP/);
+    assert.equal(trigger.textContent,'');
+    assert(trigger.querySelector('svg'));
+    assert(!h.requests.some(r=>r.url.includes('/undo')));
+    const old = enhanced(t,{history_count:1},path=>path==='/browse'?{jobs:[undoJob]}:null);
+    await old.settle();old.q('[data-view=history]').click();await old.settle();
+    assert.equal(old.q('[data-undo]'),null);
+});
+
+test('preview names one verified track; cancel, Escape and a detached confirm never send undo',async t=>{
+    const h = await undoHistory(t);
+    for (const cancel of ['Cancel','Escape','filter','collapse','history']) {
+        h.q('[data-undo]').click(); await h.settle();
+        const confirm = h.q('[data-undo-confirm]');
+        assert.match(h.q('[data-undo-editor]').textContent,/Artist – Track A.*Venus.*Trash.*Apple Music/);
+        if (cancel === 'Cancel') h.q('[data-undo-editor] button').click();
+        if (cancel === 'Escape') confirm.dispatchEvent(new h.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        if (cancel === 'filter') h.q('[data-search]').dispatchEvent(new h.w.Event('input',{bubbles:true}));
+        if (cancel === 'collapse') { h.close(); h.open(); await h.settle(); }
+        if (cancel === 'history') h.q('[data-view=queue]').click();
+        assert.equal(h.q('[data-undo-editor]'),null);
+        confirm.click();
+    }
+    assert.equal(h.requests.filter(r=>r.url.endsWith('/undo')).length,0);
+});
+
+test('an album requires an explicit track selection; double click sends exactly one receipt and refreshes both lists',async t=>{
+    const files = [undoFile,{...undoFile,id:'copy-b',title:'B <img src=x>',token:'proof-b'}];
+    const jobs = [{...undoJob,files:2,undo_count:2}];
+    let commit;
+    const h = await undoHistory(t,{jobs,files,reply(r,path){
+        if (path === '/undo') { commit = r; return true; }
+        if (path === '/downloads') {
+            replyJSON(r,{revision:revisionB,downloads:[],destinations:{},removed_keys:['track:123']});return true;
+        }
+    }});
+    h.q('[data-undo]').click(); await h.settle();
+    assert.deepEqual(JSON.parse(h.requests.at(-1).data),{id:undoJob.id});
+    const picker = h.q('[data-undo-editor] select'), confirm = h.q('[data-undo-confirm]');
+    assert.equal(confirm.disabled,true);
+    picker.selectedIndex = 2; picker.dispatchEvent(new h.w.Event('change'));
+    assert.equal(confirm.disabled,false);
+    assert.equal(h.q('[data-undo-editor] img'),null);
+    confirm.click();confirm.click();
+    assert.deepEqual(JSON.parse(commit.data),{id:undoJob.id,file_id:'copy-b',token:'proof-b'});
+    assert.equal(h.requests.filter(r=>r.url.endsWith('/undo')).length,1);
+    jobs.length=0;
+    h.data.download_revision=revisionB;
+    replyJSON(commit,{removed:true,media_key:'track:123',revision:revisionB});
+    await h.settle();
+    assert.equal(h.q('[data-undo]'),null);
+    assert.equal(h.q('[data-history-jobs]').textContent,'No matching downloads.');
+    assert.equal(downloadRequests(h).length,1);
+    assert.match(h.w.document.querySelector('#tm-beatportdl-status').textContent,/removed from Apple Music/);
+});
+
+test('unverified, stale, mixed and malformed previews cannot trigger a removal',async t=>{
+    const h = await undoHistory(t,{jobs:[{...undoJob,undo_count:2}],reply:(_,path)=>path==='/undo/preview'});
+    for (const files of [[],[null],[{...undoFile,mode:'local'}],[{...undoFile,music:false}],
+        [{...undoFile,token:''}],[{...undoFile,title:'x\ny'}],[undoFile,undoFile],
+        [undoFile,{...undoFile,id:'other',title:' '+undoFile.title}]]) {
+        h.q('[data-undo]').click();replyJSON(h.requests.at(-1),{files});await h.settle();
+        assert.equal(h.q('[data-undo-confirm]'),null);
+        h.q('[data-undo-editor] button').click();
+    }
+    h.q('[data-undo]').click();
+    const late=h.requests.at(-1);
+    h.q('[data-view=settings]').click();
+    replyJSON(late,{files:[undoFile]});await h.settle();
+    assert.equal(h.q('[data-undo-editor]'),null);
+    assert(!h.requests.some(r=>r.url.endsWith('/undo')));
+});
+
+test('an uncertain undo never replays or claims success and reconciles server status',async t=>{
+    for (const respond of [r=>r.ontimeout(),r=>replyJSON(r,{removed:false}),r=>r.onload({status:409}),
+        r=>replyJSON(r,{removed:true}),r=>replyJSON(r,{removed:true,revision:revisionB,media_key:'track:999'})]) {
+        const h=await undoHistory(t,{reply(r,path){
+            if (path!=='/undo') return false;
+            respond(r);return true;
+        }});
+        h.q('[data-undo]').click();await h.settle();
+        h.q('[data-undo-confirm]').click();await h.settle();
+        assert.equal(h.requests.filter(r=>r.url.endsWith('/undo')).length,1);
+        assert.equal(downloadRequests(h).length,1);
+        assert.equal(h.requests.filter(r=>r.url.endsWith('/browse')).length,2);
+        assert.equal(h.q('[data-undo-editor]'),null);
+        assert.doesNotMatch(h.w.document.querySelector('#tm-beatportdl-status').textContent,/removed from Apple Music/);
+    }
+});
+
+test('undo invalidates an older in-flight download read and preserves zero-route legacy entries',async t=>{
+    const stamp=Date.now();
+    const h=await undoHistory(t,{initial:{download_revision:revisionA,history_count:1},reply(r,path){
+        if (path==='/downloads') return true;
+        if (path!=='/undo') return false;
+        h.data.download_revision=revisionB;
+        replyJSON(r,{removed:true,media_key:'track:123',revision:revisionB});return true;
+    }});
+    h.q('[data-undo]').click();await h.settle();
+    h.q('[data-undo-confirm]').click();await h.settle();
+    const icon=h.w.document.querySelector('article button');
+    replyJSON(downloadRequests(h)[0],{revision:revisionA,downloads:[['track:123',stamp]],destinations:{'track:123':2},removed_keys:[]});
+    await h.settle();
+    assert.equal(icon.dataset.saved,'');
+    assert.equal(downloadRequests(h).length,2);
+    replyJSON(downloadRequests(h)[1],{revision:revisionB,downloads:[['track:456',stamp],['track:123',stamp]],
+        destinations:{'track:456':0,'track:123':1},removed_keys:[]});
+    await h.settle();assert.equal(icon.dataset.saved,'iCloud Drive');
+});
+
+test('a confirmed undo in another tab retires an open preview without polling idle panels',async t=>{
+    const jobs=[undoJob], storage=sharedStorage();
+    const options={storage,jobs,initial:{download_revision:revisionA,history_count:1},reply(r,path){
+        if (path==='/downloads') {
+            replyJSON(r,{revision:jobs.length ? revisionA : revisionB,downloads:[],removed_keys:jobs.length ? [] : ['track:123']});
+            return true;
+        }
+        if (path!=='/undo') return false;
+        jobs.length=0;
+        for (const tab of [a,b]) tab.data.download_revision=revisionB;
+        replyJSON(r,{removed:true,media_key:'track:123',revision:revisionB});return true;
+    }};
+    const a=await undoHistory(t,options),b=await undoHistory(t,options),idle=mini(t,{storage});
+    await idle.settle();storage.flush();
+    const reads=idle.requests.length;
+    for (const tab of [a,b]) { tab.q('[data-undo]').click();await tab.settle(); }
+    const stale=b.q('[data-undo-confirm]');
+    a.q('[data-undo-confirm]').click();await a.settle();storage.flush();await b.settle();
+    assert.equal(b.q('[data-undo-editor]'),null);
+    assert.equal(b.q('[data-undo]'),null);
+    stale.click();assert(!b.requests.some(r=>r.url.endsWith('/undo')));
+    assert.equal(idle.requests.length,reads);
+});
+
 test('Mac mini preserves old duplicate warnings without treating local copies as iCloud saves',async t=>{
     const stamp=Date.now(), revision='c'.repeat(64);
     const storage=sharedStorage({'beatport.downloaded.v1.track:123':stamp,'beatport.destinations.v1.track:123':1,
@@ -2993,4 +3156,67 @@ test('first submission checks helper health once when the initial snapshot is un
     assert.equal(h.requests.filter(r => r.url.endsWith('/health')).length, 1);
     assert.equal(h.requests.filter(r => r.method === 'POST' && r.url.endsWith('/jobs')).length, 1);
     assert.equal(h.downloads.length, 0);
+});
+
+for (const keepCloud of [true, false]) {
+    test(`Mac mini Venus removal ${keepCloud ? 'restores the older iCloud copy' : 'clears the last copy'} across tabs and offline`, async t => {
+        const stamp = Date.now(), older = stamp - 86400000;
+        const storage = sharedStorage({'beatport.downloaded.v1.track:123':stamp});
+        const before = {revision:revisionA, downloads:[['track:123',stamp]],
+            destinations:{'track:123':keepCloud ? 3 : 2}, removed_keys:[]};
+        const after = keepCloud
+            ? {revision:revisionC, downloads:[['track:123',older]], destinations:{'track:123':1}, removed_keys:[]}
+            : {revision:revisionC, downloads:[], destinations:{}, removed_keys:['track:123']};
+        const h = mini(t, {storage, initial:{download_revision:revisionA}, reply(r,path) {
+            if (path !== '/downloads') return false;
+            r.onload({status:200, responseText:JSON.stringify(h.data.download_revision === revisionA ? before : after)});
+            return true;
+        }});
+        await h.settle();
+        const icon = tab => tab.w.document.querySelector('article button');
+        assert.equal(icon(h).dataset.saved, keepCloud ? 'iCloud Drive and Venus' : 'Venus');
+
+        // A second tab starts a read before the removal, but completes it last.
+        const stale = mini(t, {storage, initial:{download_revision:revisionB}, reply:(_,path) => path === '/downloads'});
+        await stale.settle();
+        assert.equal(downloadRequests(stale).length, 1);
+        h.data.download_revision = revisionC;
+        h.open(); await h.settle(); storage.flush();
+        function check(tab) {
+            const button = icon(tab);
+            assert.equal(button.dataset.saved, keepCloud ? 'iCloud Drive' : '');
+            assert.equal(button.textContent, keepCloud ? '✓☁' : '⇩');
+            if (keepCloud) assert.ok(button.title.includes('Downloaded ' + new Date(older).toLocaleString()));
+            else assert.doesNotMatch(button.title, /Downloaded/);
+        }
+        check(h); check(stale);
+        downloadRequests(stale)[0].onload({status:200, responseText:JSON.stringify({...before, revision:revisionB})});
+        await stale.settle(); storage.flush({reverse:true});
+        check(h); check(stale);
+        const offline = mini(t, {storage, reply(r) { r.onerror(); return true; }});
+        await offline.settle();
+        check(offline);
+    });
+}
+
+test('Mac mini omission preserves legacy marks; invalid or contradictory removals cannot erase them', async t => {
+    const stamp = Date.now();
+    const storage = sharedStorage({'beatport.downloaded.v1.track:123':stamp, 'beatport.mini.destinations.v1.track:123':2});
+    const replies = [
+        {revision:revisionA, downloads:[], destinations:{}, removed_keys:['track:456']},
+        {revision:revisionB, downloads:[], destinations:{}, removed_keys:['track:123','invalid']},
+        {revision:revisionC, downloads:[['track:123',stamp]], destinations:{'track:123':1}, removed_keys:['track:123']},
+    ];
+    for (const records of replies) {
+        const h = mini(t, {storage, initial:{download_revision:records.revision}, reply(r,path) {
+            if (path !== '/downloads') return false;
+            r.onload({status:200, responseText:JSON.stringify(records)});
+            return true;
+        }});
+        await h.settle();
+        assert.equal(downloadRequests(h).length, 1);
+        const icon = h.w.document.querySelector('article button');
+        assert.equal(icon.textContent, '✓');
+        assert.equal(icon.dataset.saved, 'Venus');
+    }
 });

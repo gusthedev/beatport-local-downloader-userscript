@@ -45,6 +45,10 @@ In each tab, a retry blocks overlapping retries of that job until the follow-up 
 - **History** loads pages on demand. Search by artist, track or release, filter destination and dates, or include cleared entries. These filters stay in History when you switch views and never apply to Queue pages. Clearing hides entries but keeps saved records and audio. **Send to Venus** uses the verified local M4A and keeps the original, without re-downloading or converting. Missing or changed files are rejected; acapellas and tools stay local.
 - **More** holds the list importer, account and pairing controls. Pasted URLs are normalized and deduplicated by media ID. The summary separates new jobs, retries, existing items and invalid lines. Invalid lines stay in the input for correction.
 
+**Undo a Venus download** (remote queue, core 2.3.0+): in **History**, use the small trash icon beside an eligible completed item. This only requests a preview. For a release, choose one verified track. Check the filename and select **Move to Trash** to remove that Venus file and its Apple Music library entry, including playlist references. Cancel or Escape dismisses the preview. Removing the library entry can affect synced devices. Restoring the file alone does not restore playlists.
+
+The server must verify ownership and the Music match, then recheck a short-lived, single-file confirmation. There is no bulk removal or automatic retry. Duplicates, unverified older downloads, iCloud Drive copies and local helpers are excluded. A separate iCloud copy keeps its checkmark. **Clear completed** only hides the history row; it never removes files.
+
 **More → Loader settings** shows the loader running in this tab (including a private installer’s build suffix) and the active core. With an older or sleeping helper, open **Loader settings** directly in Downloads. Opening settings checks GitHub’s public `loader-version.txt` at most once an hour per installation. **Check loader now** bypasses the hour in the same tab. A failed check keeps the last known release. There is no background release polling, helper wake, automatic installation, or forced reload.
 
 **Available** means GitHub has a release newer than both the running and installed loaders. **Installed · Reload** means Tampermonkey reported a different local version in this browser profile. After a downgrade, the higher-version tab shows this notice only if both installation dates confirm the lower version was installed later. Missing or tied dates favor the higher version, including private build numbers. Only the version and installation timestamp are shared for local installation detection. The anonymous request uses a fixed public URL, sends no page, pairing, or account data, and never executes the response. Cached startup still works offline.
@@ -95,7 +99,7 @@ For manual retries with helper 3.1.3, change only the `.log` extension to `.txt`
 - Cleans temporary browser object URLs on a timer or when the page closes.
 - Deduplicates repeated links within the same list row and supports Shift-click to copy a canonical Beatport URL.
 - Whole artist and label catalogs can still be pasted into **Add a list of links**. This always requires confirmation, regardless of the legacy loader’s artist/label preference.
-- Confirmed downloads show **✓** permanently and ask before downloading again. Recently submitted but unconfirmed items show **↻**, not a completed checkmark; that separate resubmission reminder lasts 90 days. Submission cleanup never deletes confirmed-download marks. Previously expired submission markers are not recreated, but saved completed jobs rebuild confirmed marks regardless of age or History visibility.
+- Confirmed downloads keep **✓** across history clears and ask before downloading again. An explicit server-confirmed removal updates the remaining destinations or clears the checkmark for the last copy. Recently submitted but unconfirmed items show **↻**; that separate reminder lasts 90 days. Submission cleanup never deletes confirmed-download marks.
 - Processes repeated row links once per batch and limits title-control work to relevant changes.
 - Provides a destination selector in the queue panel synchronized with the loader menu. Each job retains the destination selected when it was submitted.
 - On Safari 27 only, selects standard MediaSource buffering for Beatport's signed-in HLS player to prevent seeks beyond the buffered audio from freezing. Chrome and other browser versions are untouched; no browser security or privacy settings are changed.
@@ -107,7 +111,7 @@ Current versions on `main`:
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
 | Loader (`beatport-local-loader.user.js`) | **1.7.0** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.2.0** | Downloaded, validated, and cached by the loader. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.3.0** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -128,7 +132,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.8** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, choose **Downloads → Loader settings → Check shared core now** (under **More** when connected), or use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.2.0**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, choose **Downloads → Loader settings → Check shared core now** (under **More** when connected), or use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.3.0**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 
