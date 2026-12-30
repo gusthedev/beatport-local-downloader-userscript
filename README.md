@@ -42,7 +42,7 @@ In each tab, a retry blocks overlapping retries of that job until the follow-up 
 
 - **Queue** shows the current phase, prepared file counts, grouped transfers and pending work. Move an item to the front, or cancel a job that has not started. Pause takes effect after the current job. **Transfer prepared files** stays available when idle and connected, even if the waiting jobs are on another page.
 - **Issues** includes all unresolved failures, even those hidden by clearing history. Retry one job, retry a prepared transfer without re-downloading it, or confirm Retry all. A red failure icon retries the original job after confirmation. Temporary network errors get at most two automatic retries; permission and credential failures do not enter that loop. Reviewing Issues acknowledges the full list, including more than 200 entries. A later failure of the same job alerts again.
-- **History** loads pages on demand. Search by artist, track or release, filter destination and dates, or include cleared entries. These filters stay in History when you switch views and never apply to Queue pages. Clearing hides entries but keeps saved records and audio. **Send to Venus** uses the verified local M4A and keeps the original, without re-downloading or converting. Missing or changed files are rejected; acapellas and tools stay local.
+- **History** loads pages on demand. Search by artist, track or release, filter destination and dates, or include cleared entries. These filters stay in History when you switch views and never apply to Queue pages. Clearing hides entries but keeps saved records and audio. **Send to Venus** uses the verified local M4A and keeps the original, without re-downloading or converting. Missing or changed files are rejected; acapellas and tools stay local. On the remote queue, **Transfer queued** requires an explicit acceptance and a new job ID. If the transfer is unconfirmed, check Queue before trying again. The client never automatically repeats the transfer.
 - **More** holds the list importer, account and pairing controls. Pasted URLs are normalized and deduplicated by media ID. The summary separates new jobs, retries, existing items and invalid lines. Invalid lines stay in the input for correction.
 
 **Undo a Venus download** (remote queue, core 2.3.0+): in **History**, use the small trash icon beside an eligible completed item. This only requests a preview. For a release, choose one verified track. Check the filename and select **Move to Trash** to remove that Venus file and its Apple Music library entry, including playlist references. Cancel or Escape dismisses the preview. Removing the library entry can affect synced devices. Restoring the file alone does not restore playlists.
@@ -111,7 +111,7 @@ Current versions on `main`:
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
 | Loader (`beatport-local-loader.user.js`) | **1.7.0** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.3.0** | Downloaded, validated, and cached by the loader. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.3.1** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -132,7 +132,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.8** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, choose **Downloads → Loader settings → Check shared core now** (under **More** when connected), or use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.3.0**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, choose **Downloads → Loader settings → Check shared core now** (under **More** when connected), or use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.3.1**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 

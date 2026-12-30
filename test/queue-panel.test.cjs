@@ -1131,6 +1131,76 @@ test('groups waiting files and sends only job identifiers for pending actions',a
     for (const path of ['/first','/cancel']) assert.deepEqual(JSON.parse(h.requests.find(r=>r.url.endsWith(path)).data),{id:jobs[0].id});
 });
 
+async function miniTransfer(t) {
+    const job={id:'a'.repeat(32),state:'completed',mode:'local',title:'Example',can_send:true,media_key:'track:123'};
+    let transfer;
+    const h=mini(t,{initial:{history_count:1},reply(r,path){
+        if (path==='/browse') r.onload({status:200,responseText:JSON.stringify({jobs:[job],more:false})});
+        else if (path==='/send-to-venus') transfer=r;
+        else return false;
+        return true;
+    }});
+    await h.settle(); h.open(); await h.settle();
+    h.w.confirm=()=>true;
+    h.q('[data-route=local]').click();
+    h.q('[data-view=history]').click(); await h.settle();
+    const button=h.q('[data-history-jobs] button');
+    button.click(); button.click(); await h.settle();
+    assert.equal(button.disabled,true);
+    assert.deepEqual(JSON.parse(transfer.data),{id:job.id});
+    t.after(()=>{
+        assert.deepEqual(h.requests.filter(r=>r.method==='POST' && !r.url.endsWith('/browse')),[transfer]);
+        assert.equal(h.w.BEATPORTDL_CONFIG.localOnly,true);
+        assert.deepEqual(h.opened,[]);
+    });
+    return {...h,button,status:()=>h.w.document.querySelector('#tm-beatportdl-status')?.textContent,
+        async finish(value,extra={}) {
+            transfer.onload({status:200,finalUrl:transfer.url,responseText:JSON.stringify(value),...extra});
+            await h.settle();
+        }};
+}
+
+const transferAck={accepted:true,id:'b'.repeat(32)};
+for (const [name,response,extra] of [
+    ['rejected',{accepted:false}], ['rejected with ID',{...transferAck,accepted:false,error:miniProfile.token}],
+    ['missing acceptance',{id:transferAck.id}],
+    ['empty',{}], ['non-boolean',{...transferAck,accepted:'true'}],
+    ['missing ID',{accepted:true}], ['malformed ID',{accepted:true,id:'invalid'}],
+    ['non-string ID',{accepted:true,id:[transferAck.id]}], ['unexpected status',transferAck,{status:202}],
+    ['echoed source ID',{accepted:true,id:'a'.repeat(32)}],
+]) {
+    test('remote Send to Venus: '+name+' response cannot announce success or leave History',async t=>{
+        const h=await miniTransfer(t);
+        await h.finish(response,extra);
+        assert.notEqual(h.status(),'Transfer queued · original kept');
+        assert.equal(h.q('[data-view=history]').getAttribute('aria-pressed'),'true');
+        assert.match(h.q('[data-message]').textContent,/not confirmed.*check the queue/i);
+        assert.equal(h.button.disabled,false);
+        assert.equal(h.q('[data-login]').hidden,true);
+    });
+}
+
+test('remote Send to Venus: a new job receipt refreshes Queue and respects later navigation',async t=>{
+    for (const navigate of [false,true]) {
+        const h=await miniTransfer(t);
+        if (navigate) h.q('[data-view=settings]').click();
+        const reads=()=>h.requests.filter(r=>r.url.endsWith('/summary')).length;
+        const before=reads();
+        await h.finish(transferAck);
+        assert.equal(h.status(),'Transfer queued · original kept');
+        assert.equal(h.q(navigate?'[data-view=settings]':'[data-view=queue]').getAttribute('aria-pressed'),'true');
+        assert.equal(reads(),before+1);
+    }
+});
+
+test('remote Send to Venus: a redirected receipt cannot acknowledge the transfer',async t=>{
+    const h=await miniTransfer(t);
+    await h.finish(transferAck,{finalUrl:'https://other.example.test/login'});
+    assert.equal(h.q('[data-login]').hidden,false);
+    assert.equal(h.q('[data-view=history]').getAttribute('aria-pressed'),'true');
+    assert.equal(h.status(),undefined);
+});
+
 test('Send to Venus routes by ID only, preserves default and never posts a new URL',async t=>{
     const job={id:'a'.repeat(32),state:'completed',mode:'local',title:'A track',can_send:true};
     const h=enhanced(t,{},p=>p==='/browse'?{jobs:[job],more:false}:null);
@@ -1158,6 +1228,7 @@ test('a delayed transfer respects later navigation and does not clear unsaved ac
     h.q('[data-account-password]').value = 'unsaved';
     const before = h.requests.filter(r => r.url.endsWith('/summary')).length;
     transfer.onload({status:200,responseText:'{"accepted":true}'}); await h.settle();
+    assert.equal(h.w.document.querySelector('#tm-beatportdl-status').textContent,'Transfer queued · original kept');
     assert.equal(h.q('[data-view=settings]').getAttribute('aria-pressed'),'true');
     assert.equal(h.q('[data-account-username]').value,'fixture');
     assert.equal(h.q('[data-account-password]').value,'unsaved');

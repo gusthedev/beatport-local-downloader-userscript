@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.3.0
+// @version      2.3.1
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, and charts.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.3.0';
+    const CORE_VERSION = '2.3.1';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -1277,6 +1277,12 @@
                         if (!value || typeof value !== 'object' || Array.isArray(value) ||
                             ((path === '/summary' || path === '/browse' || (!post && path === '/jobs')) && !Array.isArray(value.jobs)) ||
                             (post && path === '/jobs' && !(Number.isSafeInteger(value.added) && value.added >= 0))) return offline();
+                        // A transfer creates a separate job. Never replay an ambiguous
+                        // write: it may already be queued even if the receipt was lost.
+                        if (path === '/send-to-venus' && (status !== 200 || value.accepted !== true ||
+                            typeof value.id !== 'string' || !/^[a-f0-9]{32}$/.test(value.id) || value.id === data.id)) {
+                            return finish(null, 'Transfer not confirmed. Check the queue before trying again.');
+                        }
                         finish('connected', null, value);
                     },
                 });
