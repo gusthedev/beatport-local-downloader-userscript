@@ -81,6 +81,44 @@ test('loader metadata permits the GitHub Contents API', () => {
     assert.doesNotMatch(loaderSource, /^\/\/\s*@connect\s+raw\.githubusercontent\.com\s*$/m);
 });
 
+test('remote enrollment isolates the local helper and ignores a legacy core', () => {
+    const profile = {baseURL:'https://queue.example.test/v1',token:'b'.repeat(64)};
+    const storage = new Map([
+        ['beatportLoader.remoteQueue.v1',profile], [STORAGE.token,'a'.repeat(64)],
+        [STORAGE.source,core('2.1.14')], [STORAGE.localOnly,true]
+    ]);
+    const first = runLoader({storage,response:{status:200,responseText:core('2.2.0')}});
+    const cfg = first.context.BEATPORTDL_CONFIG;
+    assert.equal(cfg.remoteQueue.baseURL,profile.baseURL);
+    assert.ok(Object.isFrozen(cfg.remoteQueue));
+    assert.equal(cfg.getHelperToken(),'');
+    cfg.setHelperToken('other');
+    assert.equal(storage.get(STORAGE.token),'a'.repeat(64));
+    assert.deepEqual([...first.context.__beatportCoreRuns],['2.2.0']);
+    assert.equal(first.requests.length,1);
+    assert.equal(first.requests[0].url,SHARED_SCRIPT_URL);
+    assert.ok(!JSON.stringify(first.requests).includes(profile.token));
+    first.menus.get('Switch Venus / iCloud Drive')();
+    const next = runLoader({storage});
+    assert.equal(next.context.BEATPORTDL_CONFIG.localOnly,false);
+    assert.equal(next.context.BEATPORTDL_CONFIG.remoteQueue.token,profile.token);
+    next.menus.get('Show shared-core status')();
+    assert.match(next.alerts[0],/New jobs: Venus/);
+    assert.ok(!next.alerts[0].includes(profile.token));
+});
+
+test('broken remote profiles never silently revert to loopback or transmit credentials', () => {
+    for (const baseURL of ['http://queue.example.test/v1','https://x@queue.example.test/v1',
+        'https://queue.example.test/v1?other','https://127.0.0.1/v1','https://queue.example.test/../v1','']) {
+        const {requests,context,menus} = runLoader({storageValues:{
+            'beatportLoader.remoteQueue.v1':{baseURL,token:'c'.repeat(64)},[STORAGE.source]:core('2.2.0')
+        }});
+        assert.equal(context.BEATPORTDL_CONFIG,undefined);
+        assert.deepEqual(requests,[]);
+        assert.ok(menus.has('Repair queue connection'));
+    }
+});
+
 test('private installer seeds or repairs pairing while public updates preserve it', () => {
     const key='beatportLoader.helperToken.v1', token='a'.repeat(64);
     assert.equal(runLoader({seed:token}).storage.get(key),token);
