@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.2.0
+// @version      2.3.0
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, and charts.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.2.0';
+    const CORE_VERSION = '2.3.0';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -157,14 +157,17 @@
     const DOWNLOAD_PREFIX = 'beatport.downloaded.v1.';
     // Prior local downloads still count for duplicate warnings, but they
     // aren't evidence that a file was written to iCloud Drive on the mini.
-    const DOWNLOAD_REVISION_KEY = remoteMode ? 'beatport.mini.downloadRevision.v1' : 'beatport.downloadRevision.v1';
+    const DOWNLOAD_REVISION_KEY = remoteMode ? 'beatport.mini.downloadRevision.v2' : 'beatport.downloadRevision.v1';
     const downloadedMemory = new Map();
     const iconsByKey = new Map();
-    const DEST_PREFIX = remoteMode ? 'beatport.mini.destinations.v1.' : 'beatport.destinations.v1.';
+    const DEST_PREFIX = remoteMode ? 'beatport.mini.record.v2.' : 'beatport.destinations.v1.';
     let jobStates = new Map();
 
     function destinationFlags(key) {
-        return typeof GM_getValue === 'function' ? Number(GM_getValue(DEST_PREFIX + key, 0)) & 3 : 0;
+        if (typeof GM_getValue !== 'function') return 0;
+        const record = GM_getValue(DEST_PREFIX + key, null);
+        if (Array.isArray(record)) return record[1] & 3;
+        return Number(record ?? (remoteMode ? GM_getValue('beatport.mini.destinations.v1.' + key, 0) : 0)) & 3;
     }
 
     function displayedJob(entry) {
@@ -215,6 +218,7 @@
                 before?.[mode]?.state !== after?.[mode]?.state || before?.[mode]?.import_only !== after?.[mode]?.import_only)) refreshKey(key);
         }
     }
+    const AFTER_UNDO = Symbol('confirm download state after undo');
     let downloadSync = null;
     let pendingDownloadRevision = '';
     const SUBMISSION_DAYS = 90;
@@ -306,6 +310,10 @@
 
     function downloadTime(media) {
         if (!media) return 0;
+        if (remoteMode) {
+            const record = GM_getValue(DEST_PREFIX + mediaKey(media), null);
+            if (Array.isArray(record)) return validDownloadTime(record[0]);
+        }
         const key = DOWNLOAD_PREFIX + mediaKey(media);
         const saved = typeof GM_getValue === 'function' ? GM_getValue(key, 0) : 0;
         return Math.max(validDownloadTime(saved), downloadedMemory.get(key) || 0);
@@ -315,24 +323,51 @@
         return Number.isSafeInteger(value) && value > 0 && value < 8640000000000000 ? value : 0;
     }
 
+    const validMediaKey = id => typeof id === 'string' && /^(track|release|playlist|chart|label|artist):[0-9]{1,20}$/.test(id);
+
+    // A Venus removal may leave an older iCloud copy. Keep its exact time
+    // and routes together. Only explicit tombstones override old local marks.
+    function syncMiniRecords(result) {
+        const records = new Map();
+        for (const entry of result.downloads) {
+            if (!Array.isArray(entry) || entry.length !== 2) return false;
+            const [id, stamp] = entry, flags = result.destinations?.[id];
+            // Imported records can predate destination tracking (flags = 0).
+            if (!validMediaKey(id) || !validDownloadTime(stamp) || ![0,1,2,3].includes(flags) || records.has(id)) return false;
+            records.set(id, [stamp, flags]);
+        }
+        for (const id of result.removed_keys) {
+            if (!validMediaKey(id) || records.has(id)) return false;
+            records.set(id, [0, 0]);
+        }
+        for (const [id, record] of records) {
+            const old = GM_getValue(DEST_PREFIX + id, null);
+            if (old?.[0] === record[0] && old[1] === record[1]) continue;
+            GM_setValue(DEST_PREFIX + id, record);
+            refreshKey(id);
+        }
+        return true;
+    }
+
     function syncDownloadedRecords(revision) {
-        if (!/^[a-f0-9]{64}$/.test(revision || '')) return;
+        if (revision !== AFTER_UNDO && !/^[a-f0-9]{64}$/.test(revision || '')) return;
         if (downloadSync) {
-            pendingDownloadRevision = revision;
+            if (pendingDownloadRevision !== AFTER_UNDO) pendingDownloadRevision = revision;
             return;
         }
         const cachedRevision = typeof GM_getValue === 'function' ? GM_getValue(DOWNLOAD_REVISION_KEY, '') : '';
         if (cachedRevision === revision) return;
         let syncedRevision = '';
-        // Reuse normal queue observations; never wake/poll the helper just for
-        // checkmarks. Per-ID monotonic writes avoid cross-tab lost updates.
+        // Normal queue reads and explicit undo are the only refresh triggers.
         downloadSync = helperRequest('/downloads', undefined, () => remoteMode).then(result => {
             if (!/^[a-f0-9]{64}$/.test(result.revision || '') || !Array.isArray(result.downloads)) return;
-            for (const entry of result.downloads) {
+            if (remoteMode && (pendingDownloadRevision === AFTER_UNDO || GM_getValue(DOWNLOAD_REVISION_KEY, '') !== cachedRevision)) return;
+            if (remoteMode && 'removed_keys' in result) {
+                if (!Array.isArray(result.removed_keys) || !syncMiniRecords(result)) return;
+            } else for (const entry of result.downloads) {
                 if (!Array.isArray(entry) || entry.length !== 2) continue;
                 const [id, stamp] = entry;
-                if (typeof id !== 'string' || !/^(track|release|playlist|chart|label|artist):[0-9]{1,20}$/.test(id)
-                    || !validDownloadTime(stamp)) continue;
+                if (!validMediaKey(id) || !validDownloadTime(stamp)) continue;
                 const key = DOWNLOAD_PREFIX + id;
                 const saved = typeof GM_getValue === 'function' ? GM_getValue(key, 0) : 0;
                 const next = Math.max(stamp, validDownloadTime(saved), downloadedMemory.get(key) || 0);
@@ -357,7 +392,7 @@
                 pendingDownloadRevision = '';
                 // Drain only a different observation, not a retry loop. The
                 // response (or another tab's cache) may already satisfy it.
-                if (pending && pending !== revision && pending !== syncedRevision) syncDownloadedRecords(pending);
+                if (pending === AFTER_UNDO || pending && pending !== revision && pending !== syncedRevision) syncDownloadedRecords(pending);
             });
     }
 
@@ -1137,6 +1172,7 @@
         lastPairingState = state;
         if (state !== 'connected') field('online').textContent = '';
         if (remoteMode) {
+            if (state !== 'connected') closeUndo();
             const labels = {
                 checking:'Checking Mac mini…', connected:'Mac mini connected',
                 login:'Sign in with Google, then reconnect to the Mac mini.',
@@ -1191,7 +1227,7 @@
 
     const miniReads = new Set(['/jobs','/summary','/health','/downloads']);
     const miniWrites = new Set(['/jobs','/browse','/pause','/resume','/cancel','/first','/send-to-venus',
-        '/retry','/retry-failed','/history/clear-failed','/history/clear-completed']);
+        '/retry','/retry-failed','/history/clear-failed','/history/clear-completed','/undo/preview','/undo']);
     function miniRequest(path, data, isCurrent, issuesRevision, order) {
         const post = data !== undefined;
         if (!remoteQueue || !(post ? miniWrites : miniReads).has(path)) {
@@ -1208,7 +1244,7 @@
                 window.clearTimeout(timer);
                 // Ancillary reads can encounter an expired Access session,
                 // but must not re-establish a disconnected queue by themselves.
-                const ancillary = path === '/browse' || path === '/downloads';
+                const ancillary = path === '/browse' || path === '/downloads' || path === '/undo/preview';
                 if (state && isCurrent() && (!ancillary || state === 'login' || state === 'denied')) pairingStatus(state, order);
                 if (error) reject(new Error(error));
                 else resolve(result);
@@ -1218,7 +1254,7 @@
             const timer = window.setTimeout(() => {
                 offline();
                 try { request?.abort(); } catch {}
-            }, 15000);
+            }, path === '/undo/preview' || path === '/undo' ? 110000 : 15000);
             try {
                 request = GM_xmlhttpRequest({
                     url, method:post ? 'POST' : 'GET', redirect:'manual', nocache:true,
@@ -1231,6 +1267,9 @@
                         if (status === 401 || status === 0 || (status >= 300 && status < 400) ||
                             (finalUrl && finalUrl !== url) || /^\s*</.test(responseText)) return login();
                         if (status === 403) return finish('denied', 'Mac mini access denied.');
+                        if ((path === '/undo/preview' || path === '/undo') && [404,409,410,422].includes(status)) {
+                            return finish(null, 'Download changed or could not be verified. Refresh History before trying again.');
+                        }
                         if (status >= 500 || !Number.isInteger(status) || status < 200) return offline();
                         if (status >= 400) return finish(null, 'Mac mini refused the request. Check the queue before retrying.');
                         let value;
@@ -1345,7 +1384,7 @@
     function setQueueOpen(open) {
         if (!queuePanel) return;
         if (field('panel').hidden === open) navigationEpoch++;
-        if (!open) { clearAccountFields(); browseEpoch++; browseKey = ''; }
+        if (!open) { closeUndo(); clearAccountFields(); browseEpoch++; browseKey = ''; }
         field('once').hidden = true;
         pendingIcon = null;
         field('toggle').hidden = open;
@@ -1476,6 +1515,7 @@
 
     function setView(next) {
         if (!modernQueue() && !field('nav').hidden) { queueMessage(remoteMode ? 'Reconnect to browse the Mac mini queue.' : 'Start the helper to browse your queue.'); return; }
+        closeUndo();
         navigationEpoch++;
         view = next; browseEpoch++; browseKey = ''; browsePage = 0;
         field('scroll').scrollTop = 0;
@@ -1489,7 +1529,97 @@
         updateQueueAttention();
     }
 
-    function queueRow(job) {
+    let undoEditor = null, undoSending = false;
+    function closeUndo(focus = false) {
+        if (!undoEditor) return;
+        const {box, button} = undoEditor;
+        undoEditor = null;
+        box.remove();
+        button.disabled = false;
+        button.setAttribute('aria-expanded', 'false');
+        if (focus) button.focus({preventScroll:true});
+    }
+
+    async function previewUndo(job, button) {
+        if (undoSending || !button.isConnected || view !== 'history' || field('panel').hidden ||
+            document.hidden || queuePageHidden || !queueLastSnapshot || lastPairingState !== 'connected') return;
+        closeUndo();
+        const box = document.createElement('div');
+        box.dataset.undoEditor = '';
+        box.innerHTML = '<small role="status">Checking Venus and Apple Music…</small><button type="button">Cancel</button>';
+        const status = box.querySelector('small'), cancel = box.querySelector('button');
+        const editor = undoEditor = {button, box};
+        const current = () => undoEditor === editor && box.isConnected;
+        button.disabled = true;
+        button.setAttribute('aria-expanded','true');
+        button.parentElement.append(box);
+        cancel.addEventListener('click', () => { if (current()) closeUndo(true); });
+        cancel.focus({preventScroll:true});
+        try {
+            const {files} = await helperRequest('/undo/preview', {id:job.id}, current);
+            if (!current()) return;
+            const valid = value => typeof value === 'string' && value.trim() && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value);
+            if (!Array.isArray(files) || !files.length || files.length > job.undo_count ||
+                !files.every(file => file?.mode === 'library' && file.music === true &&
+                    valid(file.id) && valid(file.title) && valid(file.token)) ||
+                new Set(files.map(file => file.id)).size !== files.length ||
+                new Set(files.map(file => file.title.normalize().trim().replace(/\s+/g,' '))).size !== files.length) {
+                throw new Error('No verified Venus file and Apple Music match. Nothing was removed.');
+            }
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.dataset.undoConfirm = '';
+            remove.textContent = 'Move to Trash';
+            let selected;
+            const choose = file => {
+                selected = file;
+                remove.disabled = !file;
+                status.textContent = file
+                    ? 'Move “' + file.title + '” on Venus to Trash and remove it from Apple Music, including synced playlists?'
+                    : 'Choose one Venus track to remove.';
+            };
+            if (files.length > 1) {
+                const picker = document.createElement('select');
+                picker.setAttribute('aria-label','Venus track to remove');
+                picker.add(new Option('Select a track…',''));
+                for (const file of files) picker.add(new Option(file.title));
+                picker.addEventListener('change', () => choose(files[picker.selectedIndex - 1]));
+                box.prepend(picker);
+            }
+            choose(files.length === 1 ? files[0] : null);
+            box.append(remove);
+            remove.addEventListener('click', async () => {
+                if (!current() || !selected || undoSending || document.hidden || queuePageHidden ||
+                    !queueLastSnapshot || lastPairingState !== 'connected') return;
+                undoSending = true;
+                const {id:file_id, token} = selected;
+                box.replaceChildren(status);
+                status.textContent = 'Removing from Venus and Apple Music…';
+                try {
+                    const result = await helperRequest('/undo', {id:job.id, file_id, token});
+                    if (result.removed !== true || !/^[a-f0-9]{64}$/.test(result.revision || '') ||
+                        !validMediaKey(result.media_key) || (job.media_key?.startsWith('track:') && result.media_key !== job.media_key)) {
+                        throw new Error('Removal not confirmed. Check History before trying again.');
+                    }
+                    showStatus('Moved to Trash on Venus · removed from Apple Music');
+                } catch (error) {
+                    showStatus(error.message, false);
+                } finally {
+                    undoSending = false;
+                    if (current()) closeUndo(true);
+                    browseKey = ''; browseEpoch++;
+                    // Even a lost response may have committed. Reconcile from
+                    // the server; never infer deletion or replay the mutation.
+                    syncDownloadedRecords(AFTER_UNDO);
+                    await refreshQueueAfterAction();
+                }
+            });
+        } catch (error) {
+            if (current()) { status.textContent = error.message; cancel.textContent = 'Close'; }
+        }
+    }
+
+    function queueRow(job, history) {
         const row = document.createElement('article');
         const title = document.createElement('strong'); title.textContent = job.title;
         const mode = document.createElement('small');
@@ -1514,6 +1644,19 @@
             const music = {pending:'Music import pending', imported:'Imported into Music', hazel:'Hazel', failed:'Music import needs attention'};
             const status = Object.hasOwn(music, job.music_status) && music[job.music_status];
             if (status && !state.textContent.includes(status)) state.textContent += ' · ' + status;
+        }
+        if (history && remoteMode && job.state === 'completed' && job.mode === 'library' && !job.local_exception &&
+            job.label !== 'Duplicate' && typeof job.id === 'string' && job.id &&
+            Number.isSafeInteger(job.undo_count) && job.undo_count > 0) {
+            const undo = document.createElement('button');
+            undo.type = 'button';
+            undo.dataset.undo = '';
+            undo.title = 'Remove from Venus and Apple Music…';
+            undo.setAttribute('aria-label', 'Remove from Venus and Apple Music: ' + job.title);
+            undo.setAttribute('aria-expanded','false');
+            undo.innerHTML = '<svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>';
+            undo.addEventListener('click', () => previewUndo(job, undo));
+            row.append(undo);
         }
         row.append(title, mode, state, detail);
         if (job.files > 1 && job.state === 'processing') {
@@ -1567,6 +1710,7 @@
     // no corresponding Beatport link and can change without a new snapshot.
     const historyListeners = new Map();
     function watchHistoryDestinations(list) {
+        if (undoEditor && !undoEditor.box.isConnected) closeUndo();
         const keys = new Set();
         for (const row of list.children) {
             if (!row._mediaKey) continue;
@@ -1599,7 +1743,7 @@
             const signature = JSON.stringify(job);
             let row = existing.get(id);
             if (!row || row._signature !== signature) {
-                const next = queueRow(job);
+                const next = queueRow(job, list === field('history-jobs'));
                 next.dataset.id = id; next._signature = signature;
                 if (row) row.replaceWith(next);
                 row = next;
@@ -1714,6 +1858,7 @@
     }
 
     function setQueueSnapshot(snapshot) {
+        if (!snapshot) closeUndo();
         const changed = !!snapshot !== !!queueLastSnapshot;
         queueLastSnapshot = snapshot;
         if (!changed) return;
@@ -2039,6 +2184,12 @@
             [data-message]:empty,[data-online]:empty { display:none; }
             article:first-child { border-top:none; }
             article button { margin:5px 5px 0 0; }
+            article [data-undo] { float:right;display:grid;place-items:center;margin:-3px 0 0 6px;width:26px;height:26px;
+              padding:0;background:transparent;color:#9aada4; }
+            article [data-undo]:is(:hover,:focus-visible):not(:disabled),article [data-undo-confirm]:not(:disabled) {
+              background:#492c2c;color:#ffb4ab; }
+            [data-undo-editor] { margin-top:8px;padding:9px;background:#222d28;border-radius:8px; }
+            [data-undo-editor] small { color:#e3ebe6;font-size:12px; }
             article[data-state=failed] div,[data-issues] article div { color:#ffa09a; }
             article[data-state=processing] div,article[data-state=downloading] div { color:#79ebb1; }
             progress { appearance:none;display:block;width:100%;height:4px;margin-top:7px;border:0;border-radius:3px;overflow:hidden;background:#34433e; }
@@ -2143,6 +2294,13 @@
         field('history').addEventListener('toggle', () => updateQueueAttention());
         try {
             if (typeof GM_addValueChangeListener === 'function') {
+                if (remoteMode) GM_addValueChangeListener(DOWNLOAD_REVISION_KEY, (_key, _old, revision, remote) => {
+                    if (!remote || view !== 'history' || field('panel').hidden || document.hidden || queuePageHidden ||
+                        !queueLastSnapshot || queueLastSnapshot.download_revision === revision ||
+                        GM_getValue(DOWNLOAD_REVISION_KEY, '') !== revision) return;
+                    browseEpoch++; browseKey = '';
+                    refreshQueueAfterAction();
+                });
                 GM_addValueChangeListener(QUEUE_ERROR_SEEN_KEY, (_key, oldValue, newValue, remote) => {
                     if (!remote) return; // Our local state already includes this write.
                     // Include the overwritten value and read current storage too:
@@ -2199,6 +2357,7 @@
         }
         field('waiting').addEventListener('toggle', () => { if (queueLastSnapshot) drawLists(); });
         field('filters').addEventListener('input', () => {
+            closeUndo();
             window.clearTimeout(searchTimer);
             browseEpoch++; browseKey = ''; browsePage = 0;
             searchTimer = window.setTimeout(() => {
@@ -2207,6 +2366,7 @@
         });
         for (const [key, step] of [['previous',-1],['next',1]]) field(key).addEventListener('click', () => {
             if (!modernQueue()) return;
+            closeUndo();
             browsePage = Math.max(0,browsePage+step);
             browse(queueLastSnapshot);
         });
@@ -2238,16 +2398,20 @@
         field('pause').addEventListener('click', () => panelAction(queueLastSnapshot?.paused ? '/resume' : '/pause'));
         field('add').addEventListener('click', queueBatch);
         // Typing in our controls must not trigger Beatport's keyboard player shortcuts.
-        queuePanel.addEventListener('keydown', event => { if (event.key === 'Escape') setQueueOpen(false); event.stopPropagation(); });
+        queuePanel.addEventListener('keydown', event => {
+            if (event.key === 'Escape') undoEditor ? closeUndo(true) : setQueueOpen(false);
+            event.stopPropagation();
+        });
         window.addEventListener('pointerdown', event => {
             if (!event.composedPath().includes(queueHost) && (!field('panel').hidden || !field('once').hidden)) setQueueOpen(false);
         }, { passive:true });
         window.addEventListener('keydown', event => { if (event.key === 'Escape') setQueueOpen(false); });
         document.addEventListener('visibilitychange', () => {
-            if (document.hidden) suspendQueuePolling();
+            if (document.hidden) { closeUndo(); suspendQueuePolling(); }
             else resumeQueuePolling();
         });
         window.addEventListener('pagehide', () => {
+            closeUndo();
             clearAccountFields();
             queuePageHidden = true;
             suspendQueuePolling();
