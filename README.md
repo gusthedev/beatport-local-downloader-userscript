@@ -99,7 +99,7 @@ For manual retries with helper 3.1.3, change only the `.log` extension to `.txt`
 - Cleans temporary browser object URLs on a timer or when the page closes.
 - Deduplicates repeated links within the same list row and supports Shift-click to copy a canonical Beatport URL.
 - Whole artist and label catalogs can still be pasted into **Add a list of links**. This always requires confirmation, regardless of the legacy loader’s artist/label preference.
-- Confirmed downloads keep **✓** across history clears and ask before downloading again. An explicit server-confirmed removal updates the remaining destinations or clears the checkmark for the last copy. Recently submitted but unconfirmed items show **↻**; that separate reminder lasts 90 days. Submission cleanup never deletes confirmed-download marks.
+- Confirmed downloads keep **✓** across history clears and ask before downloading again. An explicit server-confirmed removal updates the remaining destinations or clears the checkmark for the last copy. Older replies without `removed_keys` can still add legacy marks for other items, but only a removal-aware response can change an exact record or confirm a re-download for that item. Recently submitted but unconfirmed items show **↻**; that separate reminder lasts 90 days. Submission cleanup never deletes confirmed-download marks.
 - Processes repeated row links once per batch and limits title-control work to relevant changes.
 - Provides a destination selector in the queue panel synchronized with the loader menu. Each job retains the destination selected when it was submitted.
 - On Safari 27 only, selects standard MediaSource buffering for Beatport's signed-in HLS player to prevent seeks beyond the buffered audio from freezing. Chrome and other browser versions are untouched; no browser security or privacy settings are changed.
@@ -111,7 +111,7 @@ Current versions on `main`:
 | Component | Version | How it is installed and updated |
 | --- | --- | --- |
 | Loader (`beatport-local-loader.user.js`) | **1.7.0** | Installed and updated by Tampermonkey. |
-| Shared core (`beatport-local-hazel.user.js`) | **2.3.1** | Downloaded, validated, and cached by the loader. |
+| Shared core (`beatport-local-hazel.user.js`) | **2.3.2** | Downloaded, validated, and cached by the loader. |
 
 Install [`beatport-local-loader.user.js`](https://raw.githubusercontent.com/gusthedev/beatport-local-downloader-userscript/main/beatport-local-loader.user.js) in Tampermonkey once. The loader installs the shared core automatically; do not install the core as a second userscript.
 
@@ -132,7 +132,7 @@ On first use, the loader downloads, validates, and starts the shared core. After
 
 Loader **1.6.8** keeps one core for offline startup. An invalid download leaves the cache intact. If a saved core fails during startup, the loader discards it and blocks the same failing code from being saved again. There is no automatic return to an older version. Check for an updated core when online. Late responses from other tabs cannot overwrite a newer update.
 
-To fetch the current core immediately, choose **Downloads → Loader settings → Check shared core now** (under **More** when connected), or use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.3.1**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
+To fetch the current core immediately, choose **Downloads → Loader settings → Check shared core now** (under **More** when connected), or use Tampermonkey's **Check for shared-core updates now** menu command, then reload Beatport. Use **Show shared-core status** to check the active and cached versions; the current core is **2.3.2**. Other menu commands show the download panel or switch new jobs between normal and local-only routing.
 
 Enter or Space expands the account section. Enter inside a credential field submits the form. The fields clear immediately on submission.
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.3.1
+// @version      2.3.2
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, and charts.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.3.1';
+    const CORE_VERSION = '2.3.2';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -163,9 +163,11 @@
     const DEST_PREFIX = remoteMode ? 'beatport.mini.record.v2.' : 'beatport.destinations.v1.';
     let jobStates = new Map();
 
-    function destinationFlags(key) {
-        if (typeof GM_getValue !== 'function') return 0;
-        const record = GM_getValue(DEST_PREFIX + key, null);
+    function destinationRecord(key) {
+        return typeof GM_getValue === 'function' ? GM_getValue(DEST_PREFIX + key, null) : 0;
+    }
+
+    function destinationFlags(key, record = destinationRecord(key)) {
         if (Array.isArray(record)) return record[1] & 3;
         return Number(record ?? (remoteMode ? GM_getValue('beatport.mini.destinations.v1.' + key, 0) : 0)) & 3;
     }
@@ -311,7 +313,7 @@
     function downloadTime(media) {
         if (!media) return 0;
         if (remoteMode) {
-            const record = GM_getValue(DEST_PREFIX + mediaKey(media), null);
+            const record = destinationRecord(mediaKey(media));
             if (Array.isArray(record)) return validDownloadTime(record[0]);
         }
         const key = DOWNLOAD_PREFIX + mediaKey(media);
@@ -368,11 +370,15 @@
                 if (!Array.isArray(entry) || entry.length !== 2) continue;
                 const [id, stamp] = entry;
                 if (!validMediaKey(id) || !validDownloadTime(stamp)) continue;
+                // Legacy replies cannot distinguish an old Venus mark from a
+                // re-download. Only syncMiniRecords may replace an exact tuple.
+                const record = destinationRecord(id);
+                if (remoteMode && Array.isArray(record)) continue;
                 const key = DOWNLOAD_PREFIX + id;
                 const saved = typeof GM_getValue === 'function' ? GM_getValue(key, 0) : 0;
                 const next = Math.max(stamp, validDownloadTime(saved), downloadedMemory.get(key) || 0);
                 const flags = result.destinations?.[id];
-                const oldFlags = destinationFlags(id);
+                const oldFlags = destinationFlags(id, record);
                 const routes = oldFlags | (Number.isInteger(flags) ? flags & 3 : 0);
                 if (routes !== oldFlags && typeof GM_setValue === 'function') GM_setValue(DEST_PREFIX + id, routes);
                 downloadedMemory.set(key, next);

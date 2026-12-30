@@ -3270,6 +3270,64 @@ for (const keepCloud of [true, false]) {
     });
 }
 
+for (const keepCloud of [false, true]) {
+    test(`legacy Mac mini downloads cannot overwrite ${keepCloud ? 'a retained iCloud copy' : 'a confirmed removal'} across tabs`, async t => {
+        const stamp = Date.now(), older = stamp - 86400000;
+        const record = 'beatport.mini.record.v2.track:123', legacy = 'beatport.downloaded.v1.track:123';
+        const storage = sharedStorage({[legacy]:stamp, 'beatport.mini.destinations.v1.track:456':1});
+        const after = keepCloud
+            ? {downloads:[['track:123',older]], destinations:{'track:123':1}, removed_keys:[]}
+            : {downloads:[], removed_keys:['track:123']};
+        const a = mini(t, {storage, initial:{download_revision:revisionA}, reply(r,path) {
+            if (path !== '/downloads') return false;
+            replyJSON(r, {revision:revisionA, ...after}); return true;
+        }});
+        await a.settle();
+        // This read starts *after* the removal was committed, so the in-flight
+        // revision guard alone cannot protect the exact record.
+        const b = mini(t, {storage, initial:{download_revision:revisionB}, reply(r,path) {
+            if (path !== '/downloads') return false;
+            replyJSON(r, {revision:revisionB, downloads:[['track:123',stamp+1],['track:456',stamp]],
+                destinations:{'track:123':2,'track:456':2}}); return true;
+        }});
+        await b.settle(); storage.flush({reverse:true});
+        assert.deepEqual(storage.get(record), keepCloud ? [older,1] : [0,0]);
+        assert.equal(storage.get(legacy), stamp, 'do not update the fallback timestamp either');
+        assert.equal(storage.get('beatport.mini.record.v2.track:456'), 3, 'unrelated legacy routes still merge');
+        assert.equal(storage.get('beatport.downloaded.v1.track:456'), stamp);
+        for (const tab of [a,b]) {
+            const icon = tab.w.document.querySelector('article button');
+            assert.equal(icon.dataset.saved, keepCloud ? 'iCloud Drive' : '');
+            assert.equal(icon.textContent, keepCloud ? '✓☁' : '⇩');
+            if (keepCloud) assert.ok(icon.title.includes(new Date(older).toLocaleString()));
+            else assert.doesNotMatch(icon.title, /Downloaded/);
+        }
+    });
+}
+
+test('an exact Mac mini re-download replaces a removal even with a legacy read in flight', async t => {
+    const record = 'beatport.mini.record.v2.track:123', stamp = Date.now();
+    const storage = sharedStorage({[record]:[0,0], 'beatport.mini.downloadRevision.v2':revisionA});
+    const a = mini(t, {storage, initial:{download_revision:revisionB}, reply:(_,path) => path === '/downloads'});
+    await a.settle();
+    const b = mini(t, {storage, initial:{download_revision:revisionC}, reply(r,path) {
+        if (path !== '/downloads') return false;
+        replyJSON(r, {revision:revisionC, downloads:[['track:123',stamp]], destinations:{'track:123':2}, removed_keys:[]});
+        return true;
+    }});
+    await b.settle();
+    replyJSON(downloadRequests(a)[0], {revision:revisionB, downloads:[['track:123',stamp-1]], destinations:{'track:123':1}});
+    await a.settle(); storage.flush({reverse:true});
+    assert.deepEqual(storage.get(record), [stamp,2]);
+    assert.equal(storage.get('beatport.mini.downloadRevision.v2'), revisionC);
+    for (const tab of [a,b]) {
+        const icon = tab.w.document.querySelector('article button');
+        assert.equal(icon.textContent, '✓');
+        assert.equal(icon.dataset.saved, 'Venus');
+        assert.equal(downloadRequests(tab).length, 1);
+    }
+});
+
 test('Mac mini omission preserves legacy marks; invalid or contradictory removals cannot erase them', async t => {
     const stamp = Date.now();
     const storage = sharedStorage({'beatport.downloaded.v1.track:123':stamp, 'beatport.mini.destinations.v1.track:123':2});
