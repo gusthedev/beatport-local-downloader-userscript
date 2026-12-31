@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.3.3
+// @version      2.3.4
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, and charts.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.3.3';
+    const CORE_VERSION = '2.3.4';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -157,7 +157,9 @@
     const DOWNLOAD_PREFIX = 'beatport.downloaded.v1.';
     // Prior local downloads still count for duplicate warnings, but they
     // aren't evidence that a file was written to iCloud Drive on the mini.
-    const DOWNLOAD_REVISION_KEY = remoteMode ? 'beatport.mini.downloadRevision.v2' : 'beatport.downloadRevision.v1';
+    // A v2 revision could be committed despite a dropped removal. Recheck once
+    // on the next normal observation, keeping the existing per-item records.
+    const DOWNLOAD_REVISION_KEY = remoteMode ? 'beatport.mini.downloadRevision.v3' : 'beatport.downloadRevision.v1';
     const downloadedMemory = new Map();
     const iconsByKey = new Map();
     const LOCAL_DEST_PREFIX = 'beatport.destinations.v1.';
@@ -333,9 +335,13 @@
 
     const validMediaKey = id => typeof id === 'string' && /^(track|release|playlist|chart|label|artist):[0-9]{1,20}$/.test(id);
 
+    function sameMiniRecord(saved, expected) {
+        return Array.isArray(saved) && saved.length === 2 && saved[0] === expected[0] && saved[1] === expected[1];
+    }
+
     // A Venus removal may leave an older iCloud copy. Keep its exact time
     // and routes together. Only explicit tombstones override old local marks.
-    function syncMiniRecords(result) {
+    function syncMiniRecords(result, cachedRevision) {
         const records = new Map();
         for (const entry of result.downloads) {
             if (!Array.isArray(entry) || entry.length !== 2) return false;
@@ -349,9 +355,11 @@
             records.set(id, [0, 0]);
         }
         for (const [id, record] of records) {
-            const old = GM_getValue(DEST_PREFIX + id, null);
-            if (old?.[0] === record[0] && old[1] === record[1]) continue;
+            if (sameMiniRecord(destinationRecord(id), record)) continue;
+            if (GM_getValue(DOWNLOAD_REVISION_KEY, '') !== cachedRevision) return false;
             GM_setValue(DEST_PREFIX + id, record);
+            // A silent storage failure must leave this revision retryable.
+            if (!sameMiniRecord(destinationRecord(id), record)) return false;
             refreshKey(id);
         }
         return true;
@@ -371,7 +379,7 @@
             if (!/^[a-f0-9]{64}$/.test(result.revision || '') || !Array.isArray(result.downloads)) return;
             if (remoteMode && (pendingDownloadRevision === AFTER_UNDO || GM_getValue(DOWNLOAD_REVISION_KEY, '') !== cachedRevision)) return;
             if (remoteMode && 'removed_keys' in result) {
-                if (!Array.isArray(result.removed_keys) || !syncMiniRecords(result)) return;
+                if (!Array.isArray(result.removed_keys) || !syncMiniRecords(result, cachedRevision)) return;
             } else for (const entry of result.downloads) {
                 if (!Array.isArray(entry) || entry.length !== 2) continue;
                 const [id, stamp] = entry;
@@ -392,9 +400,10 @@
                 if (saved !== next || routes !== oldFlags) refreshKey(id);
             }
             // Do not replace a revision another tab committed during this read.
-            if (typeof GM_setValue === 'function'
-                && (typeof GM_getValue !== 'function' || GM_getValue(DOWNLOAD_REVISION_KEY, '') === cachedRevision)) {
+            if (typeof GM_setValue === 'function') {
+                if (typeof GM_getValue === 'function' && GM_getValue(DOWNLOAD_REVISION_KEY, '') !== cachedRevision) return;
                 GM_setValue(DOWNLOAD_REVISION_KEY, result.revision);
+                if (remoteMode && GM_getValue(DOWNLOAD_REVISION_KEY, '') !== result.revision) return;
             }
             syncedRevision = result.revision;
         }).catch(() => { /* Keep confirmed cached marks when the helper sleeps. */ })
