@@ -3328,6 +3328,77 @@ test('an exact Mac mini re-download replaces a removal even with a legacy read i
     }
 });
 
+for (const routes of [1, 3]) {
+    test(`Mac mini removal warns about an independent local download (old routes ${routes}) without restoring a mark`, async t => {
+        const stamp = Date.now(), key = 'beatport.mini.record.v2.track:123';
+        const storage = sharedStorage({
+            'beatport.downloaded.v1.track:123':stamp, 'beatport.destinations.v1.track:123':routes,
+            'beatport.submitted.v1.track:123':routes === 1 ? stamp - 91*86400000 : stamp, [key]:[stamp,2]
+        });
+        const h = mini(t,{storage});
+        await h.settle();
+        const icon = h.w.document.querySelector('article button');
+        assert.equal(icon.dataset.saved,'Venus');
+        const other = mini(t,{storage,initial:{download_revision:revisionA},reply(r,path) {
+            if (path !== '/downloads') return false;
+            replyJSON(r,{revision:revisionA,downloads:[],removed_keys:['track:123']}); return true;
+        }});
+        await other.settle(); storage.flush({reverse:true});
+        assert.equal(icon.dataset.saved,'');
+        assert.equal(icon.textContent,routes === 1 ? '⇩' : '↻');
+        assert.doesNotMatch(icon.title,/Downloaded|iCloud|Venus/);
+        const prompts = [];
+        h.w.confirm = message => { prompts.push(message); return prompts.length > 1; };
+        icon.click();
+        assert.equal(actionPosts(h).length,0);
+        onceMenu(h,'local').click(); await h.settle();
+        assert.equal(prompts.length,2,'one warning per action, even with a recent submission');
+        for (const prompt of prompts) assert.match(prompt,/downloaded locally/i);
+        const [post] = actionPosts(h);
+        assert.deepEqual(JSON.parse(post.data),{urls:['https://www.beatport.com/track/example/123'],mode:'local'});
+        assert.deepEqual(storage.get(key),[0,0]);
+    });
+}
+
+test('Mac mini removal ignores shared timestamps, legacy remote flags and unconfirmed local evidence', async t => {
+    const stamp = Date.now();
+    for (const [time, routes] of [[stamp,0],[stamp,2],[stamp,'1'],[stamp,5],[0,1],['123',3]]) {
+        const storage = sharedStorage({
+            'beatport.downloaded.v1.track:123':time, 'beatport.destinations.v1.track:123':routes,
+            'beatport.mini.destinations.v1.track:123':3, 'beatport.mini.record.v2.track:123':[0,0]
+        });
+        const h = mini(t,{storage}); await h.settle();
+        const icon = h.w.document.querySelector('article button');
+        assert.equal(icon.textContent,'⇩'); assert.equal(icon.dataset.saved,'');
+        const prompts = [];
+        h.w.confirm = message => { prompts.push(message); return false; };
+        icon.click(); await h.settle();
+        assert.deepEqual(prompts,[]);
+        assert.equal(actionPosts(h).length,1);
+        assert.equal(JSON.parse(actionPosts(h)[0].data).force,undefined);
+    }
+});
+
+test('retained iCloud and re-downloaded Venus records take precedence over local history for repeat warnings', async t => {
+    const stamp = Date.now(), key = 'beatport.mini.record.v2.track:123';
+    const storage = sharedStorage({'beatport.downloaded.v1.track:123':stamp, 'beatport.destinations.v1.track:123':1,
+        [key]:[0,0]});
+    const h = mini(t,{storage}); await h.settle();
+    const icon = h.w.document.querySelector('article button'), prompts = [];
+    h.w.confirm = message => { prompts.push(message); return false; };
+    const other = mini(t,{storage}); await other.settle();
+    for (const [time,flags,mode,label] of [[stamp-60000,1,'local','iCloud Drive'],[stamp+1000,2,'library','Venus']]) {
+        other.w.GM_setValue(key,[time,flags]); storage.flush();
+        assert.equal(icon.dataset.saved,label);
+        assert.ok(icon.title.includes(new Date(time).toLocaleString()));
+        onceMenu(h,mode).click();
+        assert.deepEqual(prompts.splice(0),['This item was already downloaded. Download again?']);
+    }
+    onceMenu(h,'local').click(); await h.settle();
+    assert.deepEqual(prompts,[],'Venus alone is not an iCloud download');
+    assert.equal(actionPosts(h).length,1);
+});
+
 test('Mac mini omission preserves legacy marks; invalid or contradictory removals cannot erase them', async t => {
     const stamp = Date.now();
     const storage = sharedStorage({'beatport.downloaded.v1.track:123':stamp, 'beatport.mini.destinations.v1.track:123':2});
