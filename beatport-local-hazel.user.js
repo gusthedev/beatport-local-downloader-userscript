@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Beatport Local FLAC Download (Hazel)
 // @namespace    local.beatportdl.hazel
-// @version      2.3.2
+// @version      2.3.3
 // @description  Adds local BeatportDL buttons for tracks, releases, playlists, and charts.
 // @author       Gustavo
 // @match        https://www.beatport.com/*
@@ -14,7 +14,7 @@
     'use strict';
 
     const INSTANCE_KEY = Symbol.for('tm.beatportdl.local.instance');
-    const CORE_VERSION = '2.3.2';
+    const CORE_VERSION = '2.3.3';
     const loaderConfig = typeof globalThis.BEATPORTDL_CONFIG === 'object' && globalThis.BEATPORTDL_CONFIG
         ? globalThis.BEATPORTDL_CONFIG
         : {};
@@ -160,7 +160,8 @@
     const DOWNLOAD_REVISION_KEY = remoteMode ? 'beatport.mini.downloadRevision.v2' : 'beatport.downloadRevision.v1';
     const downloadedMemory = new Map();
     const iconsByKey = new Map();
-    const DEST_PREFIX = remoteMode ? 'beatport.mini.record.v2.' : 'beatport.destinations.v1.';
+    const LOCAL_DEST_PREFIX = 'beatport.destinations.v1.';
+    const DEST_PREFIX = remoteMode ? 'beatport.mini.record.v2.' : LOCAL_DEST_PREFIX;
     let jobStates = new Map();
 
     function destinationRecord(key) {
@@ -310,15 +311,20 @@
         return Boolean(element?.closest(`[${OWNED_ATTRIBUTE}]`));
     }
 
-    function downloadTime(media) {
-        if (!media) return 0;
-        if (remoteMode) {
-            const record = destinationRecord(mediaKey(media));
-            if (Array.isArray(record)) return validDownloadTime(record[0]);
-        }
-        const key = DOWNLOAD_PREFIX + mediaKey(media);
+    function downloadTime(id, record = remoteMode && destinationRecord(id)) {
+        if (!id) return 0;
+        if (remoteMode && Array.isArray(record)) return validDownloadTime(record[0]);
+        const key = DOWNLOAD_PREFIX + id;
         const saved = typeof GM_getValue === 'function' ? GM_getValue(key, 0) : 0;
         return Math.max(validDownloadTime(saved), downloadedMemory.get(key) || 0);
+    }
+
+    function hadLocalDownloadBeforeRemoval(id, record) {
+        if (!remoteMode || !Array.isArray(record) || record.length !== 2 || record[0] !== 0 || record[1] !== 0) return false;
+        // Only the old local helper wrote this flag. The shared timestamp alone
+        // may belong to Venus, so never use it to restore a mark or force a job.
+        const routes = GM_getValue(LOCAL_DEST_PREFIX + id, 0);
+        return (routes === 1 || routes === 3) && validDownloadTime(GM_getValue(DOWNLOAD_PREFIX + id, 0)) > 0;
     }
 
     function validDownloadTime(value) {
@@ -413,11 +419,11 @@
         const media = icon._tmBeatportMedia;
         if (!media) return;
         const when = submissionTime(media);
-        const downloaded = downloadTime(media);
+        const id = mediaKey(media), record = destinationRecord(id);
+        const downloaded = downloadTime(id, record);
         icon.classList.toggle('tm-beatportdl-local-submitted', Boolean(when));
         icon.classList.toggle('tm-beatportdl-local-downloaded', Boolean(downloaded));
-        const id = mediaKey(media);
-        const flags = destinationFlags(id);
+        const flags = destinationFlags(id, record);
         const entry = jobStates.get(id);
         const job = displayedJob(entry), state = job?.status;
         const mark = { queued:'◷', downloading:'↓', processing:'⋯', waiting_venus:'⇢', failed:'!' }[state];
@@ -512,7 +518,7 @@
     function setFeedback(icon, success) {
         clearFeedback(icon);
         icon.disabled = true;
-        icon.textContent = success ? (downloadTime(icon._tmBeatportMedia) ? '✓' : '…') : '!';
+        icon.textContent = success ? (downloadTime(mediaKey(icon._tmBeatportMedia)) ? '✓' : '…') : '!';
         icon.classList.toggle('tm-beatportdl-local-queued', success);
         icon.classList.toggle('tm-beatportdl-local-error', !success);
         const timer = window.setTimeout(() => clearFeedback(icon, true), FEEDBACK_MS);
@@ -571,11 +577,16 @@
             showStatus(jobLabel(issue) + (queueLastSnapshot ? '' : remoteMode ? ' · Use Reconnect to refresh.' : ' · Use Start / reconnect to refresh.'));
             return;
         }
-        const downloaded = downloadTime(media);
-        const flags = destinationFlags(id);
+        const record = destinationRecord(id);
+        const downloaded = downloadTime(id, record);
+        const flags = destinationFlags(id, record);
         const sameDestination = downloaded && (!flags || flags & (mode === 'local' ? 1 : 2));
         if (sameDestination && !window.confirm('This item was already downloaded. Download again?')) return;
-        if (!downloaded && submissionTime(media) && !window.confirm(`This item was submitted in the last ${SUBMISSION_DAYS} days. Submit again?`)) return;
+        if (!downloaded) {
+            if (hadLocalDownloadBeforeRemoval(id, record)) {
+                if (!window.confirm('This item was previously downloaded locally. Download again?')) return;
+            } else if (submissionTime(media) && !window.confirm(`This item was submitted in the last ${SUBMISSION_DAYS} days. Submit again?`)) return;
+        }
         submitDownloadJob(media, icon, mode, !!sameDestination);
     }
 
