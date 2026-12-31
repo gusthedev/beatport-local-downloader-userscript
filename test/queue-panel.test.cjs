@@ -3305,9 +3305,162 @@ for (const keepCloud of [false, true]) {
     });
 }
 
+const miniRevisionKey = 'beatport.mini.downloadRevision.v3';
+const miniTrackKey = 'beatport.mini.record.v2.track:123';
+
+function pendingMini(t, storage, download_revision = revisionB) {
+    return mini(t, {storage, initial:{download_revision}, reply:(_,path) => path === '/downloads'});
+}
+
+async function checkMini(h, revision = h.data.download_revision) {
+    h.data.download_revision = revision;
+    h.open(); await h.settle(); h.close();
+}
+
+test('a silently dropped removal leaves the same revision retryable without polling or losing local warnings', async t => {
+    const stamp = Date.now(), storage = sharedStorage({
+        [miniRevisionKey]:revisionA, [miniTrackKey]:[stamp,2],
+        'beatport.downloaded.v1.track:123':stamp, 'beatport.destinations.v1.track:123':1,
+    });
+    const h = pendingMini(t,storage), clock = queueClock(h);
+    await h.settle();
+    const icon = h.w.document.querySelector('article button');
+    const save = h.w.GM_setValue;
+    h.w.GM_setValue = (key,value) => { if (key !== miniTrackKey) save(key,value); };
+    const result = {revision:revisionB,downloads:[],removed_keys:['track:123']};
+    await checkMini(h);
+    replyJSON(downloadRequests(h)[0],result); await h.settle();
+    assert.equal(storage.get(miniRevisionKey),revisionA);
+    assert.deepEqual(storage.get(miniTrackKey),[stamp,2]);
+    assert.equal(icon.dataset.saved,'Venus');
+    assert.equal(downloadRequests(h).length,1,'no self-retry for a repeated observation');
+    assert.deepEqual(clock.delays(),[]);
+    h.w.GM_setValue = save;
+    await checkMini(h);
+    replyJSON(downloadRequests(h)[1],result); await h.settle();
+    assert.deepEqual(storage.get(miniTrackKey),[0,0]);
+    assert.equal(storage.get(miniRevisionKey),revisionB);
+    assert.equal(icon.dataset.saved,''); assert.equal(icon.textContent,'⇩');
+    let prompt;
+    h.w.confirm = message => { prompt = message; return false; };
+    icon.click(); assert.match(prompt,/downloaded locally/);
+    await checkMini(h);
+    assert.equal(downloadRequests(h).length,2);
+    assert(h.requests.every(r => r.method === 'GET'));
+});
+
+test('another tab repairs partial persistence without rewriting the retained iCloud copy or accepting a stale response', async t => {
+    const stamp = Date.now(), removed = 'beatport.mini.record.v2.track:456';
+    const storage = sharedStorage({[miniRevisionKey]:revisionA,[miniTrackKey]:[stamp,3],[removed]:[stamp,2]});
+    const a = pendingMini(t,storage), late = pendingMini(t,storage,revisionC);
+    await a.settle(); await late.settle();
+    const save = a.w.GM_setValue;
+    a.w.GM_setValue = (key,value) => { if (key !== removed) save(key,value); };
+    const result = {revision:revisionB,downloads:[['track:123',stamp-60000]],
+        destinations:{'track:123':1},removed_keys:['track:456']};
+    replyJSON(downloadRequests(a)[0],result); await a.settle();
+    assert.deepEqual(storage.get(miniTrackKey),[stamp-60000,1]);
+    assert.deepEqual(storage.get(removed),[stamp,2]);
+    assert.equal(storage.get(miniRevisionKey),revisionA);
+    const b = pendingMini(t,storage); await b.settle();
+    replyJSON(downloadRequests(b)[0],result); await b.settle();
+    replyJSON(downloadRequests(late)[0],{revision:revisionC,downloads:[['track:456',stamp]],
+        destinations:{'track:456':2},removed_keys:['track:123']});
+    await late.settle(); storage.flush({reverse:true});
+    assert.equal(storage.get(miniRevisionKey),revisionB);
+    assert.deepEqual(storage.get(removed),[0,0]);
+    assert.equal(storage.writes.filter(w => w.key === miniTrackKey).length,1);
+    await checkMini(a);
+    for (const tab of [a,b,late]) {
+        assert.equal(downloadRequests(tab).length,1);
+        const icon = tab.w.document.querySelector('article button');
+        assert.equal(icon.textContent,'✓☁'); assert.equal(icon.dataset.saved,'iCloud Drive');
+    }
+});
+
+test('destination readback requires the exact iCloud timestamp and flags, not just a truthy record', async t => {
+    const stamp = Date.now(), storage = sharedStorage({[miniRevisionKey]:revisionA,[miniTrackKey]:[stamp,3]});
+    const h = pendingMini(t,storage); await h.settle();
+    const save = h.w.GM_setValue;
+    const result = {revision:revisionB,downloads:[['track:123',stamp-1000]],destinations:{'track:123':1},removed_keys:[]};
+    for (const [i,bad] of [[stamp,1],[stamp-1000,3],[stamp-1000,1,2]].entries()) {
+        h.w.GM_setValue = (key,value) => save(key,key === miniTrackKey ? bad : value);
+        replyJSON(downloadRequests(h)[i],result); await h.settle();
+        assert.equal(storage.get(miniRevisionKey),revisionA);
+        await checkMini(h);
+    }
+    h.w.GM_setValue = save;
+    replyJSON(downloadRequests(h)[3],result); await h.settle();
+    assert.equal(storage.get(miniRevisionKey),revisionB);
+    assert.deepEqual(storage.get(miniTrackKey),[stamp-1000,1]);
+});
+
+test('a cross-tab commit during partial persistence protects the other tab’s later re-download', async t => {
+    const stamp = Date.now(), storage = sharedStorage({[miniRevisionKey]:revisionA,[miniTrackKey]:[stamp,2]});
+    const a = pendingMini(t,storage), b = mini(t,{storage});
+    await a.settle(); await b.settle();
+    const save = a.w.GM_setValue;
+    a.w.GM_setValue = (key,value) => {
+        save(key,value);
+        if (key === 'beatport.mini.record.v2.track:456') {
+            b.w.GM_setValue(miniTrackKey,[stamp+1,2]);
+            b.w.GM_setValue(miniRevisionKey,revisionC);
+        }
+    };
+    replyJSON(downloadRequests(a)[0],{revision:revisionB,downloads:[['track:456',stamp]],
+        destinations:{'track:456':1},removed_keys:['track:123']});
+    await a.settle(); storage.flush({reverse:true});
+    assert.deepEqual(storage.get(miniTrackKey),[stamp+1,2]);
+    assert.equal(storage.get(miniRevisionKey),revisionC);
+    assert.equal(downloadRequests(a).length,1);
+    assert.equal(downloadRequests(b).length,0);
+});
+
+for (const failure of ['silent','throwing']) {
+    test(`a ${failure} revision write failure drains only a distinct pending observation and reuses persisted records`, async t => {
+        const storage = sharedStorage({[miniRevisionKey]:revisionA,[miniTrackKey]:[Date.now(),2]});
+        const h = pendingMini(t,storage), clock = queueClock(h);
+        await h.settle();
+        const save = h.w.GM_setValue;
+        h.w.GM_setValue = (key,value) => {
+            if (key !== miniRevisionKey) return save(key,value);
+            if (failure === 'throwing') throw Error('storage full');
+        };
+        const result = {revision:revisionC,downloads:[],removed_keys:['track:123']};
+        await checkMini(h,revisionC);
+        replyJSON(downloadRequests(h)[0],result); await h.settle();
+        assert.deepEqual(storage.get(miniTrackKey),[0,0]);
+        assert.equal(storage.get(miniRevisionKey),revisionA);
+        assert.equal(downloadRequests(h).length,2,'the newer observation was not committed');
+        await checkMini(h);
+        replyJSON(downloadRequests(h)[1],result); await h.settle();
+        assert.equal(downloadRequests(h).length,2,'a repeated failure must stop');
+        assert.deepEqual(clock.delays(),[]);
+        h.w.GM_setValue = save;
+        await checkMini(h);
+        replyJSON(downloadRequests(h)[2],result); await h.settle();
+        await checkMini(h);
+        assert.equal(downloadRequests(h).length,3);
+        assert.equal(storage.get(miniRevisionKey),revisionC);
+        assert.equal(storage.writes.filter(w => w.key === miniTrackKey).length,1);
+    });
+}
+
+test('an unverified revision from 2.3.3 is reconciled once even if the server revision has not changed', async t => {
+    const storage = sharedStorage({'beatport.mini.downloadRevision.v2':revisionB,[miniTrackKey]:[Date.now(),2]});
+    const h = pendingMini(t,storage); await h.settle();
+    assert.equal(downloadRequests(h).length,1);
+    replyJSON(downloadRequests(h)[0],{revision:revisionB,downloads:[],removed_keys:['track:123']});
+    await h.settle();
+    assert.deepEqual(storage.get(miniTrackKey),[0,0]);
+    const reload = pendingMini(t,storage); await reload.settle();
+    assert.equal(downloadRequests(reload).length,0);
+    assert.equal(reload.w.document.querySelector('article button').textContent,'⇩');
+});
+
 test('an exact Mac mini re-download replaces a removal even with a legacy read in flight', async t => {
     const record = 'beatport.mini.record.v2.track:123', stamp = Date.now();
-    const storage = sharedStorage({[record]:[0,0], 'beatport.mini.downloadRevision.v2':revisionA});
+    const storage = sharedStorage({[record]:[0,0], [miniRevisionKey]:revisionA});
     const a = mini(t, {storage, initial:{download_revision:revisionB}, reply:(_,path) => path === '/downloads'});
     await a.settle();
     const b = mini(t, {storage, initial:{download_revision:revisionC}, reply(r,path) {
@@ -3319,7 +3472,7 @@ test('an exact Mac mini re-download replaces a removal even with a legacy read i
     replyJSON(downloadRequests(a)[0], {revision:revisionB, downloads:[['track:123',stamp-1]], destinations:{'track:123':1}});
     await a.settle(); storage.flush({reverse:true});
     assert.deepEqual(storage.get(record), [stamp,2]);
-    assert.equal(storage.get('beatport.mini.downloadRevision.v2'), revisionC);
+    assert.equal(storage.get(miniRevisionKey), revisionC);
     for (const tab of [a,b]) {
         const icon = tab.w.document.querySelector('article button');
         assert.equal(icon.textContent, '✓');
